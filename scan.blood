@@ -53,24 +53,25 @@ pub fn scan(args: Scan) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
     if !args.entry.is_empty() { build.push(args.entry.clone()) }
     for word in ["--emit", "ir", "-o"] { build.push(word.clone()) }
     build.push(dir.clone())
-    let .Some(_) = scan_blood(args, build) else { return 2 }
+    let .Some(_) = scan_blood(args, build, true) else { return 2 }
     scan_dir(args, dir)?
 }
 
-/// Runs the compiler in the package and gives what it prints; `None`, already explained, when it fails.
-priv fn scan_blood(args: Scan, words: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+/// Runs the compiler in the package and gives what it prints; `None`, explained when `loud`, if it fails.
+priv fn scan_blood(args: Scan, words: Vec<str>, loud: bool) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
     let cmd = std.sys.command("blood")
     cmd.args = words.clone()
     cmd.cwd = args.package.clone()
     cmd.timeout_ns = std.u64.saturating_mul(std.num.max(args.timeout, 1), 1_000_000_000)
     let done = std.sys.run_bytes(cmd, 0) catch {
         std.sys.IoError { kind, .. } => {
-            scan_error("blood ${words.get_cloned(0) ?? ""} in ${args.package}: $kind")
+            scan_error("cannot run blood ${words.get_cloned(0) ?? ""} in ${args.package}: $kind (is the folder there, and blood in the PATH?)")
             return .None
         }
     }
     let said: str = std.text.from_utf8_lossy(done.stdout.view_of())
     if done.status == (std.sys.Exit.Code { code: 0 }) && !done.truncated { return .Some(said) }
+    if !loud { return .None }
     let why: str = std.text.from_utf8_lossy(done.stderr.view_of())
     scan_error("blood ${words.get_cloned(0) ?? ""} in ${args.package} failed\n${said}${why}")
     .None
@@ -150,7 +151,10 @@ priv fn scan_dir(args: Scan, dir: str) -> u8 needs { std.sys.Fs, std.sys.Process
 /// Files and lines of the checks of the package. Without them the answer is the same, only less precise.
 priv fn scan_sites(args: Scan) -> ScanSites needs { std.sys.Process, std.sys.Stdio } {
     let package: str = args.function.split(".").get_cloned(0) ?? ""
-    let .Some(text) = scan_blood(args, ["--json", "profile", "--prove", package]) else { return ScanSites { defs: [] } }
+    let .Some(text) = scan_blood(args, ["--json", "profile", "--prove", package], false) else {
+        scan_error("the compiler did not give files and lines")
+        return ScanSites { defs: [] }
+    }
     std.json.decode<ScanSites>(text) catch {
         std.json.Bad { .. } => {
             scan_error("the compiler did not give files and lines")

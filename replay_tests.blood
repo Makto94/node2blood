@@ -9,7 +9,9 @@ not a path
 
 test "a log gives its reads once, with spaces and parameters as they were asked" {
     provide { std.sys.Random.Fixed } {
-        assert paths_of(LOG)? == ["/p/ana%20maria?x=1", "/bare"]
+        let list = paths_of(LOG)?
+        assert list.paths == ["/p/ana%20maria?x=1", "/bare"]
+        assert list.left_out == 2
     }
 }
 
@@ -29,4 +31,122 @@ test "what the old service changes by itself does not hide a missing page" {
     let .Differs(why) = judge(seen, own) else { assert false; return }
     assert why == "status 200 / 404"
     let .Unstable(_) = judge(own, own) else { assert false; return }
+}
+
+test "the mark some editors put at the start does not hide the first line, and empty lines are not counted" {
+    provide { std.sys.Random.Fixed } {
+        let list = paths_of("\u{feff}/first\r\n\r\n/second\r\nhttp://shop.example/third\r\n")?
+        assert list.paths == ["/first", "/second"]
+        assert list.left_out == 1
+    }
+}
+
+test "a slash at the end of a service is not part of its address" {
+    assert base_of("http://127.0.0.1:3000/") == "http://127.0.0.1:3000"
+    assert base_of(" http://127.0.0.1:3000/app// ") == "http://127.0.0.1:3000/app"
+}
+
+priv fn order(old: str, new: str) -> Replay {
+    Replay { old: old.clone(), new: new.clone(), ignore: "date", limit: 0, timeout: 1000, file: "list.txt" }
+}
+
+priv fn reply(url: str, status: u16) -> http.StubRoute {
+    http.StubRoute.text(.Get, .Url { url: url.clone() }, status, "x")
+}
+
+test "the whole command: what it asks, what it says and how it ends" {
+    let routes: Vec<http.StubRoute> = [reply("http://old/a", 200), reply("http://new/a", 200), reply("http://old/b", 200), reply("http://new/b", 500)]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { routes }) } {
+        std.sys.write_text("list.txt", "/a\n")?
+        assert replay(order("http://old/", "http://new/"))? == 0
+        std.sys.write_text("list.txt", "/a\n/b\n")?
+        assert replay(order("http://old", "http://new"))? == 1
+        let asked: Vec<str> = []
+        for r in http.ClientStubCtrl.requests() { asked.push(r.url.clone()) }
+        // The question after a difference goes to the old service, never to the new one.
+        assert asked == ["http://old/a", "http://new/a", "http://old/a", "http://new/a", "http://old/b", "http://new/b", "http://old/b"]
+        std.sys.write_text("list.txt", "nothing to ask\n")?
+        assert replay(order("http://old", "http://new"))? == 1
+        assert replay(order("http://old/", "http://old"))? == 2
+    }
+}
+
+/// How the command ends when the old service answers with `first` and then `again`, and the new one with `new`.
+priv fn ends(first: http.ClientResponse, new: http.ClientResponse, again: http.ClientResponse) -> str {
+    match judge(gaps(first, new, []), gaps(first, again, [])) {
+        .Same => "same",
+        .Differs(_) => "differs",
+        .Unstable(_) => "unstable",
+        .Silent(_) => "silent",
+        .Skipped(_) => "skipped",
+    }
+}
+
+priv fn visit(cookie: str) -> http.ClientResponse {
+    let out = http.ClientResponse { status: 200 }
+    if !cookie.is_empty() { out.headers.set("set-cookie", cookie) catch { _ => { assert false } } }
+    out
+}
+
+test "what cannot be compared is never the same" {
+    assert ends(visit("sid=1; HttpOnly"), visit("sid=1; HttpOnly"), visit("sid=1; HttpOnly")) == "same"
+    assert ends(visit("sid=1; HttpOnly"), visit(""), visit("sid=1; HttpOnly")) == "differs"
+    for lost in ["", "sid=3", "sid=; HttpOnly", "sid=3; HttpOnly"] {
+        assert ends(visit("sid=1; HttpOnly"), visit(lost), visit("sid=2; HttpOnly")) == "unstable"
+    }
+}
+
+test "0 needs every address compared and equal" {
+    assert replay_exit(2, 0, 0) == 0
+    assert replay_exit(2, 0, 1) == 3
+    assert replay_exit(2, 1, 1) == 1
+    assert replay_exit(0, 0, 0) == 1
+}
+
+test "a header that is not UTF-8 is compared too" {
+    let odd = visit("")
+    odd.headers.set_bytes("x-l", [0x63u8, 0xe9u8]) catch { _ => { assert false } }
+    let other = visit("")
+    other.headers.set_bytes("x-l", [0x63u8, 0xe8u8]) catch { _ => { assert false } }
+    assert gaps(odd, odd, []).is_empty()
+    assert gaps(odd, visit(""), []).len() == 1
+    assert gaps(odd, other, []).len() == 1
+}
+
+test "an address that was not asked never ends with 0" {
+    assert path_of_line("x \"GET /s?q=GET /FORGET HTTP/1.1\" 200") == .Some("/s?q=GET /FORGET")
+    assert can_be_sent("/a%20b?x=1&y=%23") && !can_be_sent("/c#") && !can_be_sent("/a b") && !can_be_sent("/caffè")
+    let any = http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200 })
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(any) } {
+        std.sys.write_text("list.txt", "/a\n/c#\n")?
+        assert replay(order("http://old", "http://new"))? == 3
+        assert http.ClientStubCtrl.request_count() == 2
+        std.sys.write_text("list.txt", "/a\n/b\n")?
+        assert replay(order("http://old", "http://new"))? == 0
+        let one = order("http://old", "http://new")
+        one.limit = 1
+        assert replay(one)? == 3
+        assert replay(order("http://old", "http://new/#x"))? == 2
+        assert replay(order("http://old?a=1", "http://new"))? == 2
+    }
+}
+
+test "an address the client would refuse or cut is not sent" {
+    let .Some(cut) = path_of_line("x \"GET /a\"b HTTP/1.1\" 200") else { assert false; return }
+    assert !can_be_sent(cut)
+    for bad in ["/{id}", "/a|b", "/a^b", "/a`b", "/a<b", "/a\\b", "/100%", "/%zz", "/a[1]"] { assert !can_be_sent(bad) }
+    for good in ["/", "/a/", "//a", "/./a", "/%7e+", "/a?x[1]=2&y=%C3%A8", "/~a;b=1,2:3@4!$'()*"] { assert can_be_sent(good) }
+}
+
+test "a slash at the end of an address stays, and a header only in the new one is a difference" {
+    assert path_of_line("/a/") == .Some("/a/")
+    assert ends(visit(""), visit("sid=1"), visit("")) == "differs"
+}
+
+test "a silent service is an error" {
+    let dead: Vec<http.StubRoute> = [reply("http://old/a", 200), reply("http://new/a", 200), reply("http://old/b", 200), http.StubRoute.err(.Get, .Url { url: "http://new/b" }, .Cancelled)]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { routes: dead }) } {
+        std.sys.write_text("list.txt", "/a\n/b\n")?
+        assert replay(order("http://old", "http://new"))? == 1
+    }
 }

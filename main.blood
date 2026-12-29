@@ -20,7 +20,8 @@ pub struct Replay {
 
 priv const USAGE: str = "node2blood scan PACKAGE FUNCTION\nnode2blood replay --old URL --new URL FILE\nnode2blood keep --copies N --port N --previous \"COMMAND\" -- COMMAND\n"
 
-/// 0 when every address agrees, 1 when one differs or stays silent or nothing was compared, 2 for a wrong command.
+/// 0 only when every address agrees, 1 when one differs or stays silent or nothing was asked, 2 for a wrong command,
+/// 3 when nothing differs but some addresses were not asked or could not be compared.
 pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let text: str = std.sys.Fs.read_text(args.file) catch {
         std.Malformed { .. } => {
@@ -34,19 +35,39 @@ pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Rando
     }
     let ignored: Vec<str> = []
     for name in args.ignore.split(",") { ignored.push(name.trim().lower()) }
-    let plan = ReplayPlan { old: args.old.clone(), new: args.new.clone(), ignored, timeout_ms: args.timeout }
+    let old: str = base_of(args.old)
+    let new: str = base_of(args.new)
+    if !can_be_sent(old) || !can_be_sent(new) || old.contains("?") || new.contains("?") {
+        std.sys.Stdio.eprintln("node2blood: --old and --new take an address without `?`, `#` or spaces")
+        return 2
+    }
+    if old == new {
+        std.sys.Stdio.eprintln("node2blood: --old and --new are the same address: nothing to compare")
+        return 2
+    }
+    let plan = ReplayPlan { old, new, ignored, timeout_ms: args.timeout }
     let same: u64 = 0
     let wrong: u64 = 0
     let unstable: u64 = 0
     let asked: u64 = 0
-    for path in paths_of(text)? {
-        if args.limit != 0 && asked >= args.limit { break }
+    let not_asked: u64 = 0
+    let list = paths_of(text)?
+    for path in list.paths {
+        if args.limit != 0 && asked >= args.limit {
+            not_asked = std.u64.saturating_add(not_asked, 1)
+            continue
+        }
         asked = std.u64.saturating_add(asked, 1)
         match compare(plan, path) {
             .Same => { same = std.u64.saturating_add(same, 1) }
             .Unstable(why) => {
                 unstable = std.u64.saturating_add(unstable, 1)
                 std.sys.Stdio.write_out("unstable $path  $why\n")?
+            }
+            .Skipped(why) => {
+                asked = std.u64.saturating_sub(asked, 1)
+                not_asked = std.u64.saturating_add(not_asked, 1)
+                std.sys.Stdio.write_out("skipped  $path  $why\n")?
             }
             .Differs(why) => {
                 wrong = std.u64.saturating_add(wrong, 1)
@@ -59,7 +80,16 @@ pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Rando
         }
     }
     std.sys.Stdio.write_out("$asked asked: $same same, $wrong different or silent, $unstable unstable by themselves\n")?
-    if wrong != 0 || same == 0 { 1 } else { 0 }
+    if list.left_out != 0 {
+        std.sys.Stdio.write_out("${list.left_out} lines of the list left out: neither a path nor a GET\n")?
+    }
+    if not_asked != 0 { std.sys.Stdio.write_out("$not_asked addresses not asked\n")? }
+    replay_exit(asked, wrong, std.u64.saturating_add(unstable, not_asked))
+}
+
+/// 0 needs every address compared and equal: what could not be compared is not good news.
+pub fn replay_exit(asked: u64, wrong: u64, open: u64) -> u8 {
+    if wrong != 0 || asked == 0 { 1 } else if open != 0 { 3 } else { 0 }
 }
 
 pub fn main() -> u8 {

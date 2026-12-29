@@ -16,10 +16,12 @@ pub enum Verdict {
     Same,
     /// The new service answers something else.
     Differs(str),
-    /// The old service does not agree with itself: the address proves nothing.
+    /// The two differ only where the old service does not agree with itself: nothing is proved, good or bad.
     Unstable(str),
     /// One of the two gave no answer.
     Silent(str),
+    /// The address cannot be sent as it is written.
+    Skipped(str),
 }
 
 /// The path of a line: a bare path, or the request inside a combined access log. Only reads are kept.
@@ -29,24 +31,76 @@ pub fn path_of_line(line: str) -> Option<str> {
     for part in bare.split("\"") {
         let request: str = part.clone()
         if !request.starts_with("GET /") { continue }
-        let rest: str = request.replace("GET ", "")
-        let end: u64 = rest.rfind(" HTTP/") catch { std.NotFound { .. } => return .Some(rest) }
+        let rest: str = request[4..].clone()
+        let end: u64 = rest.rfind(" HTTP/") catch {
+            // A quote inside the address cuts it here. It stays in, so that the address is not sent cut.
+            std.NotFound { .. } => return .Some(if bare.contains(" HTTP/") { "$rest\"" } else { rest })
+        }
         return .Some(rest[..end].clone())
     }
     .None
 }
 
-/// Every distinct path, in the order it first appears.
-pub fn paths_of(text: str) -> Vec<str> needs { std.sys.Random } fails { std.sys.IoError } {
+/// The addresses of a list, and how many of its lines gave none.
+pub struct Asked {
+    paths: Vec<str>,
+    left_out: u64,
+}
+
+/// Every distinct path, in the order it first appears. A byte order mark at the start is not part of the first line.
+pub fn paths_of(text: str) -> Asked needs { std.sys.Random } fails { std.sys.IoError } {
     let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
-    let out: Vec<str> = []
-    for line in text.lines() {
-        let .Some(path) = path_of_line(line) else { continue }
+    let out = Asked { paths: [], left_out: 0 }
+    for line in text.replace("\u{feff}", "").lines() {
+        if line.trim().is_empty() { continue }
+        let .Some(path) = path_of_line(line) else {
+            out.left_out = std.u64.saturating_add(out.left_out, 1)
+            continue
+        }
         if seen.contains(path) { continue }
         seen.insert(path.clone(), true)
-        out.push(path)
+        out.paths.push(path)
     }
     out
+}
+
+/// The address of a service without the slashes at its end: every path already starts with one.
+pub fn base_of(url: str) -> str {
+    let out: str = url.trim().clone()
+    while out.ends_with("/") { out = out[..std.u64.saturating_sub(out.len(), 1)].clone() }
+    out
+}
+
+/// Whether an address reaches the server as it is written. The client refuses the bytes a URL cannot hold, and a `#`
+/// with what follows never leaves it.
+pub fn can_be_sent(path: str) -> bool {
+    let bytes: Vec<u8> = std.bytes.of_str(path)
+    let in_query: bool = false
+    for i in 0..bytes.len() {
+        let .Some(b) = peek(bytes.view_of(), i) else { return false }
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+        let one: str = snippet(bytes.view_of()[i..], 0)[1..2].clone()
+        if "#\\\"<>^`{|}".contains(one) { return false }
+        if one == "?" { in_query = true }
+        if !in_query && (one == "[" || one == "]") { return false }
+        if one == "%" && !(is_hex(peek(bytes.view_of(), std.u64.saturating_add(i, 1))) && is_hex(peek(bytes.view_of(), std.u64.saturating_add(i, 2)))) { return false }
+    }
+    true
+}
+
+priv fn is_hex(b: Option<u8>) -> bool {
+    let .Some(c) = b else { return false }
+    (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x41u8 && c <= 0x46u8) || (c >= 0x61u8 && c <= 0x66u8)
+}
+
+/// Why there is no answer to compare.
+priv fn silence(who: str, e: http.ClientError) -> Verdict {
+    match e {
+        .Response { kind: .BodyTooLarge { max, .. }, .. } => .Silent("the $who service answered with more than $max bytes: too large to compare"),
+        .Response { .. } => .Silent("the $who service gave an answer that cannot be read"),
+        .Request { kind: .Timeout { .. }, .. } => .Silent("the $who service gave no answer in time"),
+        .Request { .. } => .Silent("the $who service gave no answer"),
+    }
 }
 
 priv fn ask(base: str, path: str, timeout_ms: u64) -> Result<http.ClientResponse, http.ClientError> needs { http.Client } {
@@ -88,6 +142,19 @@ pub struct Gap {
     why: str,
 }
 
+/// Every value of a header as raw bytes: `get_all` leaves out, without saying it, a value that is not UTF-8.
+priv fn raw_values(answer: http.ClientResponse, name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for h in answer.headers.entries() { if h.name.lower() == name { out.push(h.value.clone()) } }
+    out
+}
+
+priv fn shown(values: Vec<Vec<u8>>) -> str {
+    let out: Vec<str> = []
+    for v in values { out.push(snippet(v.view_of(), 0)) }
+    if out.is_empty() { "missing" } else { std.text.join(out, ", ") }
+}
+
 /// Every part in which two answers disagree, the status first.
 pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str>) -> Vec<Gap> {
     let out: Vec<Gap> = []
@@ -95,16 +162,18 @@ pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str
     for h in old.headers.entries() {
         let name: str = h.name.lower()
         if ignored.contains(name) || has_part(out, name) { continue }
-        if old.headers.get_all(name) != new.headers.get_all(name) {
-            out.push(Gap { part: name, why: "'${old.headers.get(name) ?? ""}' / '${new.headers.get(name) ?? ""}'" })
-        }
+        let was = raw_values(old, name)
+        let now = raw_values(new, name)
+        if was != now { out.push(Gap { part: name, why: "${shown(was)} / ${shown(now)}" }) }
     }
     for h in new.headers.entries() {
         let name: str = h.name.lower()
         if ignored.contains(name) || old.headers.contains(name) || has_part(out, name) { continue }
         out.push(Gap { part: name, why: "only in the new one" })
     }
-    if body_gap(old.body.view_of(), new.body.view_of()) is .Some(why) { out.push(Gap { part: "body", why }) }
+    if body_gap(old.body.view_of(), new.body.view_of()) is .Some(why) {
+        out.push(Gap { part: "body", why })
+    }
     out
 }
 
@@ -113,8 +182,8 @@ priv fn has_part(list: Vec<Gap>, part: str) -> bool {
     false
 }
 
-/// `seen` is old against new, `own` is old against itself. A part the old service changes alone proves nothing;
-/// any other part is a difference.
+/// `seen` is old against new, `own` is old against itself. A part the old service changes alone cannot be
+/// compared, and this program does not guess: it says so. Any other part is a difference.
 pub fn judge(seen: Vec<Gap>, own: Vec<Gap>) -> Verdict {
     if seen.is_empty() { return .Same }
     for g in seen {
@@ -126,10 +195,11 @@ pub fn judge(seen: Vec<Gap>, own: Vec<Gap>) -> Verdict {
 
 /// Asks both; after a difference the old one is asked again, to know what it changes by itself.
 pub fn compare(plan: ReplayPlan, path: str) -> Verdict needs { http.Client } {
-    let .Ok(old) = ask(plan.old, path, plan.timeout_ms) else { return .Silent("the old service gave no answer") }
-    let .Ok(new) = ask(plan.new, path, plan.timeout_ms) else { return .Silent("the new service gave no answer") }
+    if !can_be_sent(path) { return .Skipped("write it percent-encoded; `#` never reaches a server") }
+    let old = ask(plan.old, path, plan.timeout_ms) catch { e => return silence("old", e) }
+    let new = ask(plan.new, path, plan.timeout_ms) catch { e => return silence("new", e) }
     let seen = gaps(old, new, plan.ignored)
     if seen.is_empty() { return .Same }
-    let .Ok(again) = ask(plan.old, path, plan.timeout_ms) else { return .Silent("the old service gave no second answer") }
+    let again = ask(plan.old, path, plan.timeout_ms) catch { e => return silence("old", e) }
     judge(seen, gaps(old, again, plan.ignored))
 }
