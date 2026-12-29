@@ -21,10 +21,19 @@ Blood is early pre-alpha. This guide promises no speed: it is about not breaking
 
 ## What we measured, so you know what to expect
 
+First the pages, moved from Next to Blood. Whole site, real traffic, before and after in different hours:
+
+| What | Before | After | Condition |
+|---|---|---|---|
+| Peak memory | 945 MB | 278 MB | Next off; part of the backend was still Node |
+| Processor time per page served | 137 ms | 56 ms | after: 18 minutes, 1,152 pages |
+
+Then the rest of the backend, API and jobs, from Node to Blood:
+
 | What | Before | After | Condition |
 |---|---|---|---|
 | Memory of the backend processes (sum of `ps`) | 178 MB, 105 of them Node | 91 MB | after removing Node, at steady state |
-| Processor | | **no saving demonstrated** | measured over five minutes |
+| Processor | | **no further saving demonstrated** | measured over five minutes, pages already in Blood |
 | API response times | | the same | first eight minutes of real traffic |
 
 One page is a different story: there Next had rendered the page and Blood filled templates learned

@@ -17,9 +17,13 @@ one answers the same before anybody depends on it.
 
 What we measured on services we moved ourselves:
 
-| | Node | Blood | Condition |
+| | Before | Blood | Condition |
 |---|---|---|---|
-| Memory of the backend processes | 178 MB | **91 MB** | the whole backend, 105 MB of it was Node; steady state |
+| Whole site, peak memory | 945 MB | **278 MB** | Next + Node backend, against Next off and its pages written by Blood; part of the backend was still Node |
+| Whole site, processor time per page | 137 ms | **56 ms** | 59% less; real traffic, divided by the pages served; the "after" is 18 minutes, 1,152 pages |
+| Player page, typical time | 104 ms | **15 ms** | median, real traffic |
+| Club page, typical time | 265 ms | **131 ms** | median, real traffic |
+| Later, removing the rest of Node: memory of the backend processes | 178 MB | **91 MB** | the whole backend, 105 MB of it was Node; steady state |
 | A page rendered by Next, through nginx | 69 ms | **12 ms** | median of the same 72 pages; Blood fills templates learned from Next; one page type, one site |
 | The same, slowest 5% | 219 ms | **70 ms** | p95 |
 | Rewriting an 11 KB JSON document | 140 us | **65 us** | our own parser against `JSON.parse` + `JSON.stringify` |
@@ -32,8 +36,12 @@ What the language gives you:
 - **Dependencies have permissions.** Each package lists what it may use, and the build refuses one that opens a socket without saying so.
 - **You can check a function for crashes.** `scan` follows the emitted code, down to the last call.
 
-What we did **not** gain: no processor saving that we could prove, and the API routes that wait for the
-database answer in the same time as before. If your service mostly waits, measure first:
+The processor saving came from the pages: rendering them in Blood instead of Next. The before and after are
+different hours of the same site, not a laboratory test.
+
+What we did **not** gain: moving the remaining Node API and jobs, after the pages, showed no further processor
+saving that we could prove in five minutes, and the API routes that wait for the database answer in the same
+time as before. If your service mostly waits, measure first:
 [when not to do it](GUIDE.md#first-when-not-to-do-it).
 
 ## Install
