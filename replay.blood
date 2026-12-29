@@ -32,7 +32,10 @@ pub fn path_of_line(line: str) -> Option<str> {
         let request: str = part.clone()
         if !request.starts_with("GET /") { continue }
         let rest: str = request[4..].clone()
-        let end: u64 = rest.rfind(" HTTP/") catch { std.NotFound { .. } => return .Some(rest) }
+        let end: u64 = rest.rfind(" HTTP/") catch {
+            // A quote inside the address cuts it here. It stays in, so that the address is not sent cut.
+            std.NotFound { .. } => return .Some(if bare.contains(" HTTP/") { "$rest\"" } else { rest })
+        }
         return .Some(rest[..end].clone())
     }
     .None
@@ -68,10 +71,26 @@ pub fn base_of(url: str) -> str {
     out
 }
 
-/// Whether every byte of an address reaches the server as it is written. A `#` and what follows never leave the client.
+/// Whether an address reaches the server as it is written. The client refuses the bytes a URL cannot hold, and a `#`
+/// with what follows never leaves it.
 pub fn can_be_sent(path: str) -> bool {
-    for b in std.bytes.of_str(path) { if b <= 0x20u8 || b >= 0x7fu8 || b == 0x23u8 || b == 0x5cu8 { return false } }
+    let bytes: Vec<u8> = std.bytes.of_str(path)
+    let in_query: bool = false
+    for i in 0..bytes.len() {
+        let .Some(b) = peek(bytes.view_of(), i) else { return false }
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+        let one: str = snippet(bytes.view_of()[i..], 0)[1..2].clone()
+        if "#\\\"<>^`{|}".contains(one) { return false }
+        if one == "?" { in_query = true }
+        if !in_query && (one == "[" || one == "]") { return false }
+        if one == "%" && !(is_hex(peek(bytes.view_of(), std.u64.saturating_add(i, 1))) && is_hex(peek(bytes.view_of(), std.u64.saturating_add(i, 2)))) { return false }
+    }
     true
+}
+
+priv fn is_hex(b: Option<u8>) -> bool {
+    let .Some(c) = b else { return false }
+    (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x41u8 && c <= 0x46u8) || (c >= 0x61u8 && c <= 0x66u8)
 }
 
 /// Why there is no answer to compare.

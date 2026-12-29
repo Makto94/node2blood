@@ -101,7 +101,7 @@ Write down every difference you want, one by one, with its reason. A new `404` c
 **node2blood.**
 
 ```sh
-node2blood replay --old http://127.0.0.1:3000 --new http://127.0.0.1:4000 access.log
+./node2blood replay --old http://127.0.0.1:3000 --new http://127.0.0.1:4000 access.log
 ```
 
 Read the `unstable` lines: a body that changes at every request cannot be compared.

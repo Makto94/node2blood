@@ -50,7 +50,7 @@ blood build --release
 ## scan
 
 ```sh
-node2blood scan demo/trappy faulty.far
+./node2blood scan demo/trappy faulty.far
 ```
 
 ```text
@@ -79,7 +79,7 @@ from Node to Blood can produce.
 ```sh
 node demo/pair.mjs 3000 4000     # leave it running, use a second terminal
 printf '/players/two%%20words\n/json\n/cut\n/trap\n/clock\n/about\n' > paths.txt
-node2blood replay --old http://127.0.0.1:3000 --new http://127.0.0.1:4000 paths.txt
+./node2blood replay --old http://127.0.0.1:3000 --new http://127.0.0.1:4000 paths.txt
 ```
 
 Output:
@@ -121,6 +121,7 @@ not even when it is missing.
   something on your service will change it: point `replay` at services where that is acceptable.
 - It takes only the path from a log: no cookies and no request headers. Signed-in pages and answers
   that depend on headers are not compared.
+- It does not compare trailers, `1xx` answers, or bytes sent after the declared length: the HTTP library drops them.
 - It does not follow redirects: a `301` against a `200` is a difference.
 - It asks one address at a time. It is not a load test and it does not compare response times.
 - It does not supervise the new service or switch back for you: the guide says how we do it.

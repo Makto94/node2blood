@@ -130,3 +130,23 @@ test "an address that was not asked never ends with 0" {
         assert replay(order("http://old?a=1", "http://new"))? == 2
     }
 }
+
+test "an address the client would refuse or cut is not sent" {
+    let .Some(cut) = path_of_line("x \"GET /a\"b HTTP/1.1\" 200") else { assert false; return }
+    assert !can_be_sent(cut)
+    for bad in ["/{id}", "/a|b", "/a^b", "/a`b", "/a<b", "/a\\b", "/100%", "/%zz", "/a[1]"] { assert !can_be_sent(bad) }
+    for good in ["/", "/a/", "//a", "/./a", "/%7e+", "/a?x[1]=2&y=%C3%A8", "/~a;b=1,2:3@4!$'()*"] { assert can_be_sent(good) }
+}
+
+test "a slash at the end of an address stays, and a header only in the new one is a difference" {
+    assert path_of_line("/a/") == .Some("/a/")
+    assert ends(visit(""), visit("sid=1"), visit("")) == "differs"
+}
+
+test "a silent service is an error" {
+    let dead: Vec<http.StubRoute> = [reply("http://old/a", 200), reply("http://new/a", 200), reply("http://old/b", 200), http.StubRoute.err(.Get, .Url { url: "http://new/b" }, .Cancelled)]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { routes: dead }) } {
+        std.sys.write_text("list.txt", "/a\n/b\n")?
+        assert replay(order("http://old", "http://new"))? == 1
+    }
+}
