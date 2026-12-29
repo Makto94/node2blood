@@ -9,7 +9,9 @@ not a path
 
 test "a log gives its reads once, with spaces and parameters as they were asked" {
     provide { std.sys.Random.Fixed } {
-        assert paths_of(LOG)? == ["/p/ana%20maria?x=1", "/bare"]
+        let list = paths_of(LOG)?
+        assert list.paths == ["/p/ana%20maria?x=1", "/bare"]
+        assert list.left_out == 2
     }
 }
 
@@ -24,9 +26,80 @@ test "a missing page, another body and a cut body are differences" {
 }
 
 test "what the old service changes by itself does not hide a missing page" {
-    let own: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '1'" }]
-    let seen: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '2'" }, Gap { part: "status", why: "200 / 404" }]
+    let own: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '1'", kind: .Value }]
+    let seen: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '2'", kind: .Value }, Gap { part: "status", why: "200 / 404", kind: .Value }]
     let .Differs(why) = judge(seen, own) else { assert false; return }
     assert why == "status 200 / 404"
     let .Unstable(_) = judge(own, own) else { assert false; return }
+}
+
+test "the mark some editors put at the start does not hide the first line, and empty lines are not counted" {
+    provide { std.sys.Random.Fixed } {
+        let list = paths_of("\u{feff}/first\r\n\r\n/second\r\nhttp://shop.example/third\r\n")?
+        assert list.paths == ["/first", "/second"]
+        assert list.left_out == 1
+    }
+}
+
+test "a slash at the end of a service is not part of its address" {
+    assert base_of("http://127.0.0.1:3000/") == "http://127.0.0.1:3000"
+    assert base_of(" http://127.0.0.1:3000/app// ") == "http://127.0.0.1:3000/app"
+}
+
+test "a cookie is its name and its attributes" {
+    assert cookie_shape("sid=1; HttpOnly; Secure") == cookie_shape("sid=22; httponly; secure")
+    assert cookie_shape("sid=1; HttpOnly; Secure") != cookie_shape("sid=1")
+    assert cookie_shape("sid=1; Expires=Tue, 29 Dec 2026 10:00:00 GMT") == cookie_shape("sid=1; Expires=Tue, 29 Dec 2026 10:00:01 GMT")
+    assert cookie_shape("sid=1; Expires=Tue, 29 Dec 2026 10:00:00 GMT") != cookie_shape("sid=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+    assert cookie_shape("sid=1") != cookie_shape("sid=")
+}
+
+priv fn page(cookie: str, body: str) -> http.ClientResponse {
+    let out = http.ClientResponse { status: 200, body: std.bytes.of_str(body) }
+    if !cookie.is_empty() { out.headers.set("set-cookie", cookie) catch { _ => { assert false } } }
+    out
+}
+
+/// The verdict when the old service answers `old` and then `again`, and the new one answers `new`.
+priv fn verdict(old: http.ClientResponse, new: http.ClientResponse, again: http.ClientResponse) -> str {
+    match judge(gaps(old, new, []), gaps(old, again, [])) {
+        .Same => "same",
+        .Differs(_) => "differs",
+        .Unstable(_) => "unstable",
+        .Silent(_) => "silent",
+    }
+}
+
+test "a cookie or a body that is gone is a difference even when the old one is new at every visit" {
+    let old = page("sid=1; HttpOnly; Secure", "a1")
+    let again = page("sid=2; HttpOnly; Secure", "a2")
+    assert verdict(old, page("sid=3; HttpOnly; Secure", "a3"), again) == "unstable"
+    assert verdict(old, page("", "a1"), again) == "differs"
+    assert verdict(old, page("sid=3", "a1"), again) == "differs"
+    assert verdict(old, page("sid=3; HttpOnly; Secure", ""), again) == "differs"
+}
+
+priv fn order(old: str, new: str) -> Replay {
+    Replay { old: old.clone(), new: new.clone(), ignore: "date", limit: 0, timeout: 1000, file: "list.txt" }
+}
+
+priv fn reply(url: str, status: u16) -> http.StubRoute {
+    http.StubRoute.text(.Get, .Url { url: url.clone() }, status, "x")
+}
+
+test "the whole command: what it asks, what it says and how it ends" {
+    let routes: Vec<http.StubRoute> = [reply("http://old/a", 200), reply("http://new/a", 200), reply("http://old/b", 200), reply("http://new/b", 500)]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { routes }) } {
+        std.sys.write_text("list.txt", "/a\n")?
+        assert replay(order("http://old/", "http://new/"))? == 0
+        std.sys.write_text("list.txt", "/a\n/b\n")?
+        assert replay(order("http://old", "http://new"))? == 1
+        let asked: Vec<str> = []
+        for r in http.ClientStubCtrl.requests() { asked.push(r.url.clone()) }
+        // The question after a difference goes to the old service, never to the new one.
+        assert asked == ["http://old/a", "http://new/a", "http://old/a", "http://new/a", "http://old/b", "http://new/b", "http://old/b"]
+        std.sys.write_text("list.txt", "nothing to ask\n")?
+        assert replay(order("http://old", "http://new"))? == 1
+        assert replay(order("http://old/", "HTTP://OLD"))? == 2
+    }
 }

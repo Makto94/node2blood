@@ -34,12 +34,19 @@ pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Rando
     }
     let ignored: Vec<str> = []
     for name in args.ignore.split(",") { ignored.push(name.trim().lower()) }
-    let plan = ReplayPlan { old: args.old.clone(), new: args.new.clone(), ignored, timeout_ms: args.timeout }
+    let old: str = base_of(args.old)
+    let new: str = base_of(args.new)
+    if old.lower() == new.lower() {
+        std.sys.Stdio.eprintln("node2blood: --old and --new are the same address: nothing to compare")
+        return 2
+    }
+    let plan = ReplayPlan { old, new, ignored, timeout_ms: args.timeout }
     let same: u64 = 0
     let wrong: u64 = 0
     let unstable: u64 = 0
     let asked: u64 = 0
-    for path in paths_of(text)? {
+    let list = paths_of(text)?
+    for path in list.paths {
         if args.limit != 0 && asked >= args.limit { break }
         asked = std.u64.saturating_add(asked, 1)
         match compare(plan, path) {
@@ -59,6 +66,9 @@ pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Rando
         }
     }
     std.sys.Stdio.write_out("$asked asked: $same same, $wrong different or silent, $unstable unstable by themselves\n")?
+    if list.left_out != 0 {
+        std.sys.Stdio.write_out("${list.left_out} lines of the list left out: neither a path nor a GET\n")?
+    }
     if wrong != 0 || same == 0 { 1 } else { 0 }
 }
 

@@ -154,3 +154,21 @@ test "the certificate carries its limits, and lines appear only for checks of th
     let bad: str = scan_report("app.far", "x86_64", ScanResult { findings: [found], functions: 2, stack: 8, narrows: [] }, sites, 20)
     assert bad.starts_with("not certified: ") && bad.contains("in app.pick at a.blood:6\n    app.far > app.pick\n")
 }
+
+/// The exit code of `scan --ir` on `text`, when the list says it is `size` bytes.
+priv fn scan_exit(text: str, size: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.write_text("MANIFEST.txt", "schema: b2.seed.ir.v1\ntarget: test\n  shard.ll $size\n")?
+    std.sys.write_text("shard.ll", text)?
+    scan(Scan { entry: "", ir: ".", stack: 65536, limit: 20, timeout: 1, package: ".", function: "app.clean" })?
+}
+
+test "the exit code says certified, not certified and cut file apart" {
+    let clean: str = SCAN_CLEAN.replace("MARK", "br label %bb_2")
+    let ends: str = SCAN_CLEAN.replace("MARK", "call void @__blood_trap_bounds(ptr @.site_.fn_aa11_7, i64 1, i64 2) #1\n  unreachable")
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        assert scan_exit(clean, clean.len())? == 0
+        assert scan_exit(ends, ends.len())? == 1
+        assert scan_exit(clean, std.u64.saturating_add(clean.len(), 1))? == 2
+        assert scan_exit(clean, std.u64.saturating_sub(clean.len(), 1))? == 2
+    } }
+}

@@ -95,7 +95,9 @@ unstable /clock  body parts at byte 0: '0' / '2'
 
 It compares the status, the headers and the body bytes. After a difference it asks the old service
 a second time and leaves out only the parts the old one changes by itself: a request id that is new
-every time does not hide a `404`. When nothing else differs, the address is reported as `unstable`.
+every time does not hide a `404`. A header or a body that is gone, and a cookie with other attributes, are
+differences even when the old service changes their value at every visit. When nothing else differs, the
+address is reported as `unstable`. Lines of the list that are neither a path nor a `GET` are counted at the end.
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -124,7 +126,10 @@ wrong command, or a list that cannot be read.
 
 - **Blood is early pre-alpha.** The language, the libraries and this tool can change or break.
 - **`unstable` means not compared.** If the old service changes the body at every request, a wrong body in
-  the new one is not seen. Read those lines, and look at those pages yourself.
+  the new one is not seen. The same holds for the value of a header or a cookie. Read those lines, and look at
+  those pages yourself.
+- An answer that is larger than the HTTP library accepts is reported as `silent`, not compared.
+- `scan` knows a method of a trait by the name the compiler gives it, for example `app.Area_for_Square`.
 - The toolchain is pinned to 0.0.23.
 - Blood's authors declare its cryptography, JWT and TLS unaudited and not for production.
 - The outputs shown here come from a Windows build. We say nothing here about other systems.
