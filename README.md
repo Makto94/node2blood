@@ -146,8 +146,8 @@ node2blood: keep: copy 2 (port 18601, previous) is up
 ```
 
 In that run the previous version answered on 18601 after 16 seconds. A new version that starts but never answers
-its health check takes longer, over three minutes with the default options, because every copy gets 30 seconds to
-start: set `--start-grace` to what your service really needs.
+its health check takes longer: **four minutes** with the default options, because every copy gets 30 seconds to
+start, and just under two with `--start-grace 5000`. Set it to what your service really needs.
 
 | Option | Meaning | Default |
 |---|---|---|
