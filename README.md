@@ -184,7 +184,8 @@ start, and just under two with `--start-grace 5000`. Set it to what your service
   can pass the trial and fall later. After the way back, `keep` only restarts it, even if the new one would now do better.
 - **A health check sees what you make it see.** With an empty `--previous-health`, or a `/health` that always says
   `200`, a previous version that cannot work passes for a good one, also when the fault is a database that both need.
-  Let `/health` fail when the service cannot do its work.
+  Let `/health` fail when the service cannot do its work, and never answer it from a cache: a `200` that is a second old
+  can be enough for a wrong way back.
 - **Slow falls.** A version that falls less than once every `--window` never goes back.
 - **The way back is not remembered.** If you start `keep` again, the new version gets another chance and has to
   fall again. After a way back, put the previous command after `--`.

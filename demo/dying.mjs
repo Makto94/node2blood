@@ -124,7 +124,7 @@ async function drive(node2blood, text) {
     },
 
     'a previous version slow to answer its check comes back even when the new one falls faster than that': async (at) => {
-      const p = keep(at, ['--rest-min', '50', '--rest-max', '50', '--health-timeout', '900', '--window', '9000', '--previous', `${word} old --slow-health 700`], ['new', '--die-after', '0']);
+      const p = keep(at, ['--rest-min', '50', '--rest-max', '50', '--health-timeout', '1500', '--window', '12000', '--previous', `${word} old --slow-health 1200`], ['new', '--die-after', '0']);
       await until('both old', async () => (await Promise.all([ask(at), ask(at + 1)])).every((a) => a?.name === 'old'), 25000);
       await stop(p);
     },
