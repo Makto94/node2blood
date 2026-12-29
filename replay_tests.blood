@@ -150,3 +150,10 @@ test "a silent service is an error" {
         assert replay(order("http://old", "http://new"))? == 1
     }
 }
+
+test "a difference in an accent can be read, and a byte is not confused with its own spelling" {
+    let accent = body_gap(std.bytes.of_str("perché").view_of(), std.bytes.of_str("perchè").view_of())
+    assert accent == .Some("parts at byte 6: '\\xa9' / '\\xa8'")
+    let zero: Vec<u8> = [0u8]
+    assert body_gap(std.bytes.of_str("\\x00").view_of(), zero.view_of()) == .Some("parts at byte 0: '\\\\x00' / '\\x00'")
+}

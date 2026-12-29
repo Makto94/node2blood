@@ -125,16 +125,24 @@ pub fn body_gap(old: [u8], new: [u8]) -> Option<str> {
     .Some("parts at byte $at: ${snippet(old, at)} / ${snippet(new, at)}")
 }
 
-/// Up to 24 bytes from `at`; what is not printable ASCII becomes a dot.
+/// Up to 24 bytes from `at`; what is not printable ASCII is written as `\xNN`, and a backslash is doubled.
 priv fn snippet(bytes: [u8], at: u64) -> str {
     let kept: Vec<u8> = []
     for step in 0..24u64 {
         let .Some(b) = peek(bytes, std.u64.saturating_add(at, step)) else { break }
-        kept.push(if b >= 0x20u8 && b < 0x7fu8 { b } else { 0x2eu8 })
+        if b >= 0x20u8 && b < 0x7fu8 {
+            if b == 0x5cu8 { kept.push(b) }
+            kept.push(b)
+        } else {
+            for c in [0x5cu8, 0x78u8, hex_digit(b / 16), hex_digit(b % 16)] { kept.push(c) }
+        }
     }
     let text: str = std.text.from_utf8_slice(kept.view_of()) catch { std.Malformed { .. } => "" }
     "'$text'"
 }
+
+/// The digit of a number under 16.
+priv fn hex_digit(n: u8) -> u8 { std.u8.saturating_add(n, if n < 10 { 0x30u8 } else { 0x57u8 }) }
 
 /// One part of an answer in which two answers disagree: `status`, `body` or a header name.
 pub struct Gap {
@@ -195,7 +203,7 @@ pub fn judge(seen: Vec<Gap>, own: Vec<Gap>) -> Verdict {
 
 /// Asks both; after a difference the old one is asked again, to know what it changes by itself.
 pub fn compare(plan: ReplayPlan, path: str) -> Verdict needs { http.Client } {
-    if !can_be_sent(path) { return .Skipped("write it percent-encoded; `#` never reaches a server") }
+    if !can_be_sent(path) { return .Skipped("it cannot be a request address as written: percent-encode it (`%` alone is `%25`, `#` never reaches a server), or compare it by hand with curl") }
     let old = ask(plan.old, path, plan.timeout_ms) catch { e => return silence("old", e) }
     let new = ask(plan.new, path, plan.timeout_ms) catch { e => return silence("new", e) }
     let seen = gaps(old, new, plan.ignored)

@@ -46,7 +46,10 @@ people feel; the rest was API calls and internal clicks.
 
 ## Step 2. Try the dangerous parts with a tiny program
 
-**Do.** Before porting, build a minimal program that touches the database driver, TLS, the headers
+**Do.** Start with `blood new app` and `blood pkg add http`: it prints the lines to copy into `package.blood`. Then read the
+`HTTP/1.1 server` section in the README of that package.
+
+Before porting, build a minimal program that touches the database driver, TLS, the headers
 your front server sends and the target machine. Run the real release build, not only the check.
 
 - The Blood 0.0.23 server accepts 32 request headers, 8 KiB in total, and the limit cannot be raised in that version.
@@ -54,6 +57,8 @@ your front server sends and the target machine. Run the real release build, not 
 - The HTTP package answers `400`, `408`, `413`, `414`, `417`, `431`, `501` and `505` on its own, without
   going through your code. While the old service is still behind, fall back on all of them.
 - By default Blood builds for x86-64-v3 and requires AVX2 (`BLOOD_CPU=generic` removes the requirement).
+- The HTTP package answers `400` to a broken `%` escape anywhere in the address and to `%2F` in the path. Node may answer them
+  in its own way, and once the old service is gone nothing catches them.
 - A PostgreSQL connection has no read timeout. Set `statement_timeout`, and remember that it does not
   protect you from a frozen server.
 
@@ -70,7 +75,9 @@ exit code 101 and without running `defer`. So: no `v[i]` and no bare arithmetic 
 wait has a maximum; every queue and cache has a ceiling; validate the whole document before using it.
 Run a supervisor that restarts the process.
 
-**node2blood.** `node2blood scan` says what can switch the process off.
+**node2blood.** `./node2blood scan <package directory> <namespace.function>` says what can switch the process off. Use it on the
+small functions that read outside data. Ordinary code that allocates memory is never certified, and a whole
+request handler gives a long list that also points inside the standard library.
 
 **Our mistake.** The status of a matched route is `200`, not `0`. We compared with the wrong value and
 the health route answered with an empty body.
@@ -105,6 +112,8 @@ Write down every difference you want, one by one, with its reason. A new `404` c
 ```
 
 Read the `unstable` lines: a body that changes at every request cannot be compared.
+`replay` has no list of accepted differences: move those addresses to a second file and write why next to them.
+It only sends `GET`: check `HEAD`, `POST` and unknown methods by hand. Addresses have to be percent-encoded.
 
 **Our mistake.** With Next switched off, 4% of the players gave `404`: the name had a space (`%20`)
 and no test contained one.
@@ -143,7 +152,8 @@ that it works:
 ./node2blood keep --copies 2 --port 8080 --previous "node old.mjs" -- ./new-service
 ```
 
-Try it before the switch: put a command that always fails after `--` and watch the previous version take over.
+Try it before the switch: put a command that always fails after `--`, for example your new
+service started with a setting that makes it refuse to start, and watch the previous version take over.
 If the previous version has no `/health`, give it `--previous-health` with a path that answers `2xx` only when it
 really works. If two versions must never run together, leave `--previous` out and go back by hand.
 
@@ -180,7 +190,7 @@ Same family: with two copies, a rate limit counted in memory doubles.
 Express can do. On our backend they were 542 in five hours, 23% of the calls, and 310 came from a single
 program. Then remove the fallback, and list what stays in Node and why.
 
-**node2blood.** `scan` and `replay` on the last routes. `keep` stays on; once the old version is gone, start it
+**node2blood.** `replay` on the last routes, `scan` on the small functions that read outside data. `keep` stays on; once the old version is gone, start it
 without `--previous`, or with the last good build of the new service there.
 
 **Our mistake.** On another of our projects we did not check after a release. The new service refuses
@@ -192,7 +202,7 @@ After each release, check that the new service is really the one answering.
 
 - [ ] The gain is measured, or you said openly there may be none.
 - [ ] Release build passes, not only the check.
-- [ ] No trap can be reached from outside input.
+- [ ] Outside data is never indexed or added without a bound: read the code, `scan` cannot certify most of it.
 - [ ] Expected outputs were written by the old code.
 - [ ] Real addresses replayed with no fallback behind; `unstable` lines read.
 - [ ] The way back was tried.
