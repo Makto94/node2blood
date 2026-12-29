@@ -20,6 +20,8 @@ pub enum Verdict {
     Unstable(str),
     /// One of the two gave no answer.
     Silent(str),
+    /// The address cannot be sent as it is written.
+    Skipped(str),
 }
 
 /// The path of a line: a bare path, or the request inside a combined access log. Only reads are kept.
@@ -29,7 +31,7 @@ pub fn path_of_line(line: str) -> Option<str> {
     for part in bare.split("\"") {
         let request: str = part.clone()
         if !request.starts_with("GET /") { continue }
-        let rest: str = request.replace("GET ", "")
+        let rest: str = request[4..].clone()
         let end: u64 = rest.rfind(" HTTP/") catch { std.NotFound { .. } => return .Some(rest) }
         return .Some(rest[..end].clone())
     }
@@ -64,6 +66,12 @@ pub fn base_of(url: str) -> str {
     let out: str = url.trim().clone()
     while out.ends_with("/") { out = out[..std.u64.saturating_sub(out.len(), 1)].clone() }
     out
+}
+
+/// Whether every byte of an address reaches the server as it is written. A `#` and what follows never leave the client.
+pub fn can_be_sent(path: str) -> bool {
+    for b in std.bytes.of_str(path) { if b <= 0x20u8 || b >= 0x7fu8 || b == 0x23u8 || b == 0x5cu8 { return false } }
+    true
 }
 
 /// Why there is no answer to compare.
@@ -115,6 +123,19 @@ pub struct Gap {
     why: str,
 }
 
+/// Every value of a header as raw bytes: `get_all` leaves out, without saying it, a value that is not UTF-8.
+priv fn raw_values(answer: http.ClientResponse, name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for h in answer.headers.entries() { if h.name.lower() == name { out.push(h.value.clone()) } }
+    out
+}
+
+priv fn shown(values: Vec<Vec<u8>>) -> str {
+    let out: Vec<str> = []
+    for v in values { out.push(snippet(v.view_of(), 0)) }
+    if out.is_empty() { "missing" } else { std.text.join(out, ", ") }
+}
+
 /// Every part in which two answers disagree, the status first.
 pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str>) -> Vec<Gap> {
     let out: Vec<Gap> = []
@@ -122,9 +143,9 @@ pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str
     for h in old.headers.entries() {
         let name: str = h.name.lower()
         if ignored.contains(name) || has_part(out, name) { continue }
-        if old.headers.get_all(name) == new.headers.get_all(name) { continue }
-        let now: str = if new.headers.contains(name) { "'${new.headers.get(name) ?? ""}'" } else { "missing" }
-        out.push(Gap { part: name, why: "'${old.headers.get(name) ?? ""}' / $now" })
+        let was = raw_values(old, name)
+        let now = raw_values(new, name)
+        if was != now { out.push(Gap { part: name, why: "${shown(was)} / ${shown(now)}" }) }
     }
     for h in new.headers.entries() {
         let name: str = h.name.lower()
@@ -155,6 +176,7 @@ pub fn judge(seen: Vec<Gap>, own: Vec<Gap>) -> Verdict {
 
 /// Asks both; after a difference the old one is asked again, to know what it changes by itself.
 pub fn compare(plan: ReplayPlan, path: str) -> Verdict needs { http.Client } {
+    if !can_be_sent(path) { return .Skipped("write it percent-encoded; `#` never reaches a server") }
     let old = ask(plan.old, path, plan.timeout_ms) catch { e => return silence("old", e) }
     let new = ask(plan.new, path, plan.timeout_ms) catch { e => return silence("new", e) }
     let seen = gaps(old, new, plan.ignored)

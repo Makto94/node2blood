@@ -101,7 +101,7 @@ second time. A part that the old one changes by itself, such as a request id, ca
 | Option | Meaning | Default |
 |---|---|---|
 | `--ignore a,b` | headers that may differ; your list replaces the default one | `date,server,connection,keep-alive,transfer-encoding,content-length,x-powered-by` |
-| `--limit N` | ask at most N addresses, `0` for all | `0` |
+| `--limit N` | ask at most N addresses, `0` for all; the others are counted | `0` |
 | `--timeout MS` | how long to wait for one answer | `10000` |
 
 | Exit code | Meaning |
@@ -109,7 +109,7 @@ second time. A part that the old one changes by itself, such as a request id, ca
 | `0` | every address was compared and is the same |
 | `1` | something differs or stays silent, or the list had nothing to ask |
 | `2` | wrong command, or a list that cannot be read |
-| `3` | nothing differs, but some addresses are `unstable`: look at them yourself |
+| `3` | nothing differs, but some addresses are `unstable`, or were not asked (`--limit`, or not percent-encoded) |
 
 If you have checked a header that is new at every visit, name it in `--ignore`: from then on nobody looks at it,
 not even when it is missing.
