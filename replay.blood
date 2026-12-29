@@ -1,0 +1,135 @@
+/// `node2blood replay`: the same addresses to the old and the new service, and every difference in the answers.
+/// Reads only: the list holds paths, and each is asked with GET.
+namespace node2blood
+
+/// The two services and how to ask them.
+pub struct ReplayPlan {
+    old: str,
+    new: str,
+    /// Header names left out of the comparison, in lower case.
+    ignored: Vec<str>,
+    timeout_ms: u64,
+}
+
+/// What happened to one address.
+pub enum Verdict {
+    Same,
+    /// The new service answers something else.
+    Differs(str),
+    /// The old service does not agree with itself: the address proves nothing.
+    Unstable(str),
+    /// One of the two gave no answer.
+    Silent(str),
+}
+
+/// The path of a line: a bare path, or the request inside a combined access log. Only reads are kept.
+pub fn path_of_line(line: str) -> Option<str> {
+    let bare: str = line.trim().clone()
+    if bare.starts_with("/") { return .Some(bare) }
+    for part in bare.split("\"") {
+        let request: str = part.clone()
+        if !request.starts_with("GET /") { continue }
+        let rest: str = request.replace("GET ", "")
+        let end: u64 = rest.rfind(" HTTP/") catch { std.NotFound { .. } => return .Some(rest) }
+        return .Some(rest[..end].clone())
+    }
+    .None
+}
+
+/// Every distinct path, in the order it first appears.
+pub fn paths_of(text: str) -> Vec<str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let .Some(path) = path_of_line(line) else { continue }
+        if seen.contains(path) { continue }
+        seen.insert(path.clone(), true)
+        out.push(path)
+    }
+    out
+}
+
+priv fn ask(base: str, path: str, timeout_ms: u64) -> Result<http.ClientResponse, http.ClientError> needs { http.Client } {
+    let patience = http.ClientTimeout { total_ms: timeout_ms }
+    try http.Client.execute(http.ClientRequest.get("$base$path").with_timeout(patience))
+}
+
+/// The byte at `i`, or `None` past the end: the only place of this file that indexes.
+priv fn peek(bytes: [u8], i: u64) -> Option<u8> {
+    if i < bytes.len() { .Some(bytes[i]) } else { .None }
+}
+
+/// Where two bodies part, with a few bytes of each; `None` when they are the same.
+pub fn body_gap(old: [u8], new: [u8]) -> Option<str> {
+    if old == new { return .None }
+    let at: u64 = 0
+    while peek(old, at) is .Some(b) {
+        let .Some(other) = peek(new, at) else { break }
+        if b != other { break }
+        at = std.u64.saturating_add(at, 1)
+    }
+    .Some("parts at byte $at: ${snippet(old, at)} / ${snippet(new, at)}")
+}
+
+/// Up to 24 bytes from `at`; what is not printable ASCII becomes a dot.
+priv fn snippet(bytes: [u8], at: u64) -> str {
+    let kept: Vec<u8> = []
+    for step in 0..24u64 {
+        let .Some(b) = peek(bytes, std.u64.saturating_add(at, step)) else { break }
+        kept.push(if b >= 0x20u8 && b < 0x7fu8 { b } else { 0x2eu8 })
+    }
+    let text: str = std.text.from_utf8_slice(kept.view_of()) catch { std.Malformed { .. } => "" }
+    "'$text'"
+}
+
+/// One part of an answer in which two answers disagree: `status`, `body` or a header name.
+pub struct Gap {
+    part: str,
+    why: str,
+}
+
+/// Every part in which two answers disagree, the status first.
+pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str>) -> Vec<Gap> {
+    let out: Vec<Gap> = []
+    if old.status != new.status { out.push(Gap { part: "status", why: "${old.status} / ${new.status}" }) }
+    for h in old.headers.entries() {
+        let name: str = h.name.lower()
+        if ignored.contains(name) || has_part(out, name) { continue }
+        if old.headers.get_all(name) != new.headers.get_all(name) {
+            out.push(Gap { part: name, why: "'${old.headers.get(name) ?? ""}' / '${new.headers.get(name) ?? ""}'" })
+        }
+    }
+    for h in new.headers.entries() {
+        let name: str = h.name.lower()
+        if ignored.contains(name) || old.headers.contains(name) || has_part(out, name) { continue }
+        out.push(Gap { part: name, why: "only in the new one" })
+    }
+    if body_gap(old.body.view_of(), new.body.view_of()) is .Some(why) { out.push(Gap { part: "body", why }) }
+    out
+}
+
+priv fn has_part(list: Vec<Gap>, part: str) -> bool {
+    for g in list { if g.part == part { return true } }
+    false
+}
+
+/// `seen` is old against new, `own` is old against itself. A part the old service changes alone proves nothing;
+/// any other part is a difference.
+pub fn judge(seen: Vec<Gap>, own: Vec<Gap>) -> Verdict {
+    if seen.is_empty() { return .Same }
+    for g in seen {
+        if !has_part(own, g.part) { return .Differs("${g.part} ${g.why}") }
+    }
+    for g in seen { return .Unstable("${g.part} ${g.why}") }
+    .Same
+}
+
+/// Asks both; after a difference the old one is asked again, to know what it changes by itself.
+pub fn compare(plan: ReplayPlan, path: str) -> Verdict needs { http.Client } {
+    let .Ok(old) = ask(plan.old, path, plan.timeout_ms) else { return .Silent("the old service gave no answer") }
+    let .Ok(new) = ask(plan.new, path, plan.timeout_ms) else { return .Silent("the new service gave no answer") }
+    let seen = gaps(old, new, plan.ignored)
+    if seen.is_empty() { return .Same }
+    let .Ok(again) = ask(plan.old, path, plan.timeout_ms) else { return .Silent("the old service gave no second answer") }
+    judge(seen, gaps(old, again, plan.ignored))
+}

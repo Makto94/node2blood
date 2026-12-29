@@ -1,0 +1,185 @@
+/// `node2blood scan`, second part: follows every symbol from one function and says why there is no certificate.
+namespace node2blood
+
+/// One reason against the certificate, with the way that leads to it.
+pub struct ScanFinding {
+    kind: str,
+    /// True for a check that ends the process, false for something the scan cannot follow.
+    ends: bool,
+    /// From the function asked for to the one that holds the problem.
+    chain: Vec<str>,
+    /// The function whose source holds the check; empty when unknown.
+    at: str,
+}
+
+pub struct ScanResult {
+    findings: Vec<ScanFinding>,
+    functions: u64,
+    /// Bytes of local variables on the deepest chain.
+    stack: u64,
+    /// The functions reached that turn a number into a smaller type.
+    narrows: Vec<str>,
+}
+
+priv struct WalkFrame { key: str, step: u64, below: u64 }
+
+priv const OPEN: u64 = std.u64.MAX
+
+/// Compiler helpers that become plain instructions. Any other `llvm.` name is a doubt.
+priv const KNOWN_HELPERS: Vec<str> = ["memcpy.", "memmove.", "memset.", "assume", "lifetime.", "threadlocal.address.", "frameaddress.", "expect.", "uadd.", "usub.", "umul.", "sadd.", "ssub.", "smul.", "umin.", "umax.", "smin.", "smax.", "abs.", "fabs.", "sqrt.", "floor.", "ceil.", "trunc.", "rint.", "round.", "roundeven.", "copysign.", "minnum.", "maxnum.", "fma.", "fptoui.sat.", "fptosi.sat.", "bswap.", "bitreverse.", "ctpop.", "ctlz.", "cttz.", "fshl.", "fshr.", "vector.reduce.", "x86.sse", "x86.ssse3.", "x86.avx", "x86.aesni.", "x86.sha", "x86.pclmulqdq", "x86.bmi.", "aarch64.neon."]
+
+/// The symbol without the mark of its file.
+priv fn walk_bare(key: str) -> str {
+    if !key.starts_with("#") { return key.clone() }
+    let cut: u64 = key.find(" ") catch { std.NotFound { .. } => return key.clone() }
+    key[std.u64.saturating_add(cut, 1)..].clone()
+}
+
+/// The name in the source of a symbol like `blood$$<cut name>$$<hash>`: the compiler writes it in full next to the hash.
+/// Without it the symbol stays as it is, and is never taken for a function somebody asked for.
+pub fn scan_name(code: ScanCode, key: str) -> str {
+    let bare: str = walk_bare(key)
+    let hash: str = bare.split("$$").get_cloned(2) ?? ""
+    code.owners.get_cloned(hash) ?? bare
+}
+
+/// Why the scan stops at this symbol whatever its code is; `None` when its code is to be followed.
+priv fn walk_stop(code: ScanCode, key: str) -> Option<ScanFault> {
+    let bare: str = walk_bare(key)
+    if scan_ending(bare) is .Some(kind) { return .Some(ScanFault { kind, ends: true, at: "" }) }
+    if bare.starts_with("blood$$std.rt.") || bare.starts_with("__blood_rt") {
+        return .Some(ScanFault { kind: "heap memory or the runtime: it can run out", ends: false, at: "" })
+    }
+    if code.nodes.contains(key) || walk_is_helper(bare) { return .None }
+    if bare == "malloc" || bare == "free" || bare.starts_with("_aligned_") {
+        return .Some(ScanFault { kind: "heap memory or the runtime: it can run out", ends: false, at: "" })
+    }
+    .Some(ScanFault { kind: "unknown symbol $bare", ends: false, at: "" })
+}
+
+priv fn walk_is_helper(bare: str) -> bool {
+    if !bare.starts_with("llvm.") { return false }
+    let name: str = bare[5..].clone()
+    for known in KNOWN_HELPERS { if name.starts_with(known) { return true } }
+    false
+}
+
+/// The functions whose name in the source is `name`: more than one when it is generic.
+pub fn scan_roots(code: ScanCode, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in code.bodies { if scan_name(code, key) == name { out.push(key.clone()) } }
+    out
+}
+
+priv fn walk_chain(code: ScanCode, parents: std.SecureMap<str, str>, key: str) -> Vec<str> {
+    let chain: Vec<str> = []
+    let at: str = key.clone()
+    while !at.is_empty() {
+        chain.push(scan_name(code, at))
+        at = parents.get_cloned(at) ?? ""
+    }
+    chain.reverse()
+    chain
+}
+
+/// Everything `roots` reach, and every reason against a certificate. `max_stack` is in bytes.
+pub fn scan_walk(code: ScanCode, roots: Vec<str>, max_stack: u64) -> ScanResult needs { std.sys.Random } fails { std.sys.IoError } {
+    let out = ScanResult { findings: [], functions: 0, stack: 0, narrows: [] }
+    let parents: std.SecureMap<str, str> = std.SecureMap.new()?
+    let queue: Vec<str> = []
+    for r in roots {
+        parents.insert(r.clone(), "")
+        queue.push(r.clone())
+    }
+    let at: u64 = 0
+    while queue.get_cloned(at) is .Some(key) {
+        at = std.u64.saturating_add(at, 1)
+        let chain: Vec<str> = walk_chain(code, parents, key)
+        if walk_stop(code, key) is .Some(f) {
+            out.findings.push(ScanFinding { kind: f.kind.clone(), ends: f.ends, chain, at: "" })
+            continue
+        }
+        let .Some(node) = code.nodes.get_cloned(key) else { continue }
+        if node.body { out.functions = std.u64.saturating_add(out.functions, 1) }
+        if node.narrows { out.narrows.push(scan_name(code, key)) }
+        for f in node.faults {
+            let at_name: str = code.owners.get_cloned(f.at) ?? ""
+            out.findings.push(ScanFinding { kind: f.kind.clone(), ends: f.ends, chain: chain.clone(), at: at_name })
+        }
+        for r in node.refs {
+            if parents.contains(r) { continue }
+            parents.insert(r.clone(), key.clone())
+            queue.push(r.clone())
+        }
+    }
+    for r in roots { walk_depth(code, r, parents, mut out)? }
+    if out.stack > max_stack {
+        let chain: Vec<str> = walk_chain(code, parents, roots.get_cloned(0) ?? "")
+        out.findings.push(ScanFinding { kind: "${out.stack} bytes of local variables on one chain, more than $max_stack", ends: false, chain, at: "" })
+    }
+    out
+}
+
+/// Depth first from `root`: finds recursion, and adds up the local variables of the deepest chain.
+priv fn walk_depth(code: ScanCode, root: str, parents: std.SecureMap<str, str>, mut out: ScanResult) needs { std.sys.Random } fails { std.sys.IoError } {
+    let depth: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let work: Vec<WalkFrame> = [WalkFrame { key: root.clone(), step: 0, below: 0 }]
+    depth.insert(root.clone(), OPEN)
+    while !work.is_empty() {
+        let frame = work.pop() catch { std.NotFound { .. } => return }
+        let child: Option<str> = match code.nodes.get_view(frame.key) {
+            .Some(node) => node.refs.get_cloned(frame.step),
+            .None => .None,
+        }
+        let .Some(to) = child else {
+            let total: u64 = std.u64.saturating_add(frame.below, walk_locals(code, frame.key, parents, mut out))
+            depth.insert(frame.key.clone(), total)
+            out.stack = std.num.max(out.stack, total)
+            continue
+        }
+        let known: Option<u64> = depth.get_cloned(to)
+        if known.is_none() && walk_stop(code, to).is_none() {
+            // The step stays: when `to` is done, this frame finds its depth here.
+            depth.insert(to.clone(), OPEN)
+            work.push(frame)
+            work.push(WalkFrame { key: to, step: 0, below: 0 })
+            continue
+        }
+        if known == .Some(OPEN) {
+            walk_recursion(code, work, frame.key, to, mut out)
+        } else {
+            frame.below = std.num.max(frame.below, known ?? 0)
+        }
+        frame.step = std.u64.saturating_add(frame.step, 1)
+        work.push(frame)
+    }
+}
+
+/// Records the circle that closes when `from` names `to` again. A constant that names itself is not one.
+priv fn walk_recursion(code: ScanCode, work: Vec<WalkFrame>, from: str, to: str, mut out: ScanResult) {
+    let circle: Vec<str> = []
+    for frame in work { if frame.key == to || !circle.is_empty() { circle.push(frame.key.clone()) } }
+    if from != to || circle.is_empty() { circle.push(from.clone()) }
+    let has_code: bool = false
+    let chain: Vec<str> = []
+    for key in circle {
+        if code.nodes.get_view(key) is .Some(node) { has_code = has_code || node.body }
+        chain.push(scan_name(code, key))
+    }
+    chain.push(scan_name(code, to))
+    if has_code { out.findings.push(ScanFinding { kind: "recursion: the stack can run out", ends: false, chain, at: "" }) }
+}
+
+/// Bytes of the local variables of one function.
+priv fn walk_locals(code: ScanCode, key: str, parents: std.SecureMap<str, str>, mut out: ScanResult) -> u64 {
+    let total: u64 = 0
+    let .Some(node) = code.nodes.get_view(key) else { return 0 }
+    for local in node.locals {
+        if local_size(code.types, local) is .Some(size) {
+            total = std.u64.saturating_add(total, size)
+            continue
+        }
+        out.findings.push(ScanFinding { kind: "local variable of unknown size: $local", ends: false, chain: walk_chain(code, parents, key), at: "" })
+    }
+    total
+}

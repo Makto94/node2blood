@@ -1,0 +1,98 @@
+/// A package full of faults, put here on purpose for `node2blood scan`: one function for each fault, and some without.
+namespace faulty
+
+/// Index past the end.
+pub fn pick(v: [u8], i: u64) -> u8 {
+    v[i]
+}
+
+/// A sum that does not fit.
+pub fn total(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+/// Division by zero.
+pub fn share(sum: u64, people: u64) -> u64 {
+    sum / people
+}
+
+/// A slice of text that cuts a character in two.
+pub fn initial(name: str) -> u64 {
+    let head: view str = name[..1]
+    head.len()
+}
+
+/// Three calls away from the fault.
+pub fn far(v: [u8], i: u64) -> u8 {
+    if i == 0 { return 0 }
+    middle(v, i)
+}
+
+priv fn middle(v: [u8], i: u64) -> u8 {
+    if i == 1 { return 1 }
+    pick(v, i)
+}
+
+/// Two faults of two kinds in one function.
+pub fn mean(v: [u8], i: u64, parts: u64) -> u64 {
+    let first: u64 = v[i].to_u64()
+    first / parts
+}
+
+/// No check at all, but the stack ends with a large `n`.
+pub fn deep(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    deep(n >> 1) ^ n
+}
+
+/// Calls what it is given: nobody knows what that is.
+pub fn through(f: fn(u64) -> u64, n: u64) -> u64 {
+    f(n)
+}
+
+/// Heap memory can run out.
+pub fn copy(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in v { out.push(b) }
+    out
+}
+
+priv const PAGE: [u8; 262144] = [0u8; 262144]
+
+/// No check, no recursion, no heap: only a very large local variable.
+pub fn wide(k: u64) -> u8 {
+    let page: [u8; 262144] = PAGE
+    page[k & 1023] = 7u8
+    page[k & 2047]
+}
+
+/// A number that does not fit: it changes in silence, the process goes on.
+pub fn narrow(x: u64) -> u8 {
+    x.to_u8()
+}
+
+/// Nothing here can end the process.
+pub fn clean(v: [u8], limit: u64) -> u64 {
+    let found: u64 = 0
+    for b in v {
+        if found >= limit { return limit }
+        if is_digit(b) { found = std.u64.saturating_add(found, 1) }
+    }
+    found
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let n: u64 = args.len()
+        let word: str = args.get_cloned(0) ?? "none"
+        let v: Vec<u8> = copy(word)
+        let sums: u64 = total(n, n) ^ share(n, n) ^ initial(word) ^ mean(v.view_of(), n, n) ^ deep(n) ^ clean(v.view_of(), n)
+        let bytes: u8 = pick(v.view_of(), n) ^ far(v.view_of(), n) ^ wide(n) ^ narrow(n)
+        (sums ^ through(if n == 0 { deep } else { twice }, n)).to_u8() ^ bytes
+    }
+}
+
+priv fn twice(n: u64) -> u64 { n << 1 }

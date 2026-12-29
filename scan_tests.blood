@@ -1,0 +1,156 @@
+namespace node2blood
+
+/// Two functions as the compiler writes them: `clean` calls `is_digit`, and nothing ends the process.
+priv const SCAN_CLEAN: str = r#"source_filename = "shard"
+declare hidden void @__blood_trap_bounds(ptr, i64, i64) cold noreturn noinline nounwind
+@.fn_aa11 = hidden unnamed_addr constant [26 x i8] c"app:app.clean#aa11\00", align 1
+@.fn_bb22 = hidden unnamed_addr constant [29 x i8] c"app:app.is_digit#bb22\00", align 1
+@.site_.fn_aa11_7 = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @.fn_aa11 to i64), i64 ptrtoint (ptr @.site_.fn_aa11_7 to i64)) to i32), i32 7 }, align 4
+define internal fastcc noundef i64 @blood$app_app.clean$aa11(ptr noalias align 1 dereferenceable(16) %arg_0, i64 noundef %arg_1) align 64 #0 {
+entry_alloca:
+  %slot_0 = alloca i64, align 8
+  br label %bb_0
+bb_0:
+  %r_0 = load i64, ptr %slot_0, align 8 ; a comment that names @nothing
+  switch i64 %r_0, label %bb_1 [
+    i64 0, label %bb_1
+  ]
+bb_1:
+  %r_1 = call fastcc noundef i1 @blood$app_app.is_digit$bb22(i8 1)
+  call void @llvm.assume(i1 true) [ "separate_storage"(ptr %slot_0, ptr %arg_0) ]
+  MARK
+  ret i64 %r_0
+}
+define internal fastcc noundef i1 @blood$app_app.is_digit$bb22(i8 noundef %arg_0) #0 {
+  %r_0 = icmp uge i8 %arg_0, 48
+  ret i1 %r_0
+}
+"#
+
+priv fn scan_code_of(units: Vec<str>) -> ScanCode needs { std.sys.Random } fails { ScanUnreadable, std.sys.IoError } {
+    let code: ScanCode = ScanCode.empty()?
+    for i in 0..units.len() { scan_unit(mut code, units.get_cloned(i) ?? "", i)? }
+    code
+}
+
+/// The kinds of problem of `function`, joined; "certified" when there is none, "no such function" without a root.
+priv fn scan_kinds(units: Vec<str>, function: str) -> str needs { std.sys.Random } fails { ScanUnreadable, std.sys.IoError } {
+    let code: ScanCode = scan_code_of(units)?
+    let roots: Vec<str> = scan_roots(code, function)
+    if roots.is_empty() { return "no such function" }
+    let result: ScanResult = scan_walk(code, roots, 65536)?
+    if result.findings.is_empty() { return "certified" }
+    let kinds: Vec<str> = []
+    for f in result.findings { kinds.push(f.kind.clone()) }
+    std.text.join(kinds, "; ")
+}
+
+/// `clean` with one more line in its body.
+priv fn scan_with(line: str) -> str needs { std.sys.Random } fails { ScanUnreadable, std.sys.IoError } {
+    scan_kinds([SCAN_CLEAN.replace("MARK", line)], "app.clean")?
+}
+
+test "a function without checks is certified, and one index makes the certificate fall" {
+    provide { std.sys.Random.Fixed } {
+        assert scan_with("br label %bb_2")? == "certified"
+        let code: ScanCode = scan_code_of([SCAN_CLEAN.replace("MARK", "call void @__blood_trap_bounds(ptr @.site_.fn_aa11_7, i64 1, i64 2) #1\n  unreachable")])?
+        let result: ScanResult = scan_walk(code, scan_roots(code, "app.clean"), 65536)?
+        assert result.findings.len() == 1
+        for f in result.findings {
+            assert f.ends && f.kind == "index out of range" && f.at == "app.clean" && f.chain == ["app.clean"]
+        }
+    }
+}
+
+test "what the scan does not know is never certified" {
+    provide { std.sys.Random.Fixed } {
+        assert scan_with("call void %fp(i64 1)")? == "call through a pointer"
+        assert scan_with("call void (ptr, ...) @outside(ptr null)")? == "unknown symbol outside"
+        assert scan_with("call void asm sideeffect \"ud2\", \"\"()")? == "inline assembly"
+        assert scan_with("call void inttoptr (i64 7 to ptr)()")? == "call that cannot be read"
+        assert scan_with("%r = va_arg ptr %arg_0, i32")? == "unknown instruction va_arg"
+        assert scan_with("call void @llvm.eh.unwind(i64 1)")? == "unknown symbol llvm.eh.unwind"
+        assert scan_with("call void @llvm.trap()")? == "trap"
+        assert scan_with("unreachable")? == "point the compiler calls unreachable"
+        assert scan_with("store ptr @__blood_trap_bounds, ptr %slot_0")? == "index out of range"
+        assert scan_with("tail call fastcc i64 @blood$$std.rt.alloc$$cc(i64 1)")? == "heap memory or the runtime: it can run out"
+        assert scan_kinds([SCAN_CLEAN.replace("MARK", "br label %x")], "app.is")? == "no such function"
+    }
+}
+
+test "recursion is found, alone and through another function" {
+    provide { std.sys.Random.Fixed } {
+        assert scan_with("%x = call i64 @blood$$app_app.clean$$aa11(ptr null, i64 1)")? == "recursion: the stack can run out"
+        let both: str = SCAN_CLEAN.replace("MARK", "br label %x").replace("  %r_0 = icmp uge i8 %arg_0, 48", "  %x = call i64 @blood$$app_app.clean$$aa11(ptr null, i64 1)")
+        assert scan_kinds([both], "app.clean")? == "recursion: the stack can run out"
+    }
+}
+
+test "large, variable and unknown locals get no certificate" {
+    provide { std.sys.Random.Fixed } {
+        assert scan_with("%p = alloca [262144 x i8], align 1")?.contains("bytes of local variables")
+        assert scan_with("%p = alloca i8, i64 %r_0, align 1")?.contains("unknown size")
+        assert scan_with("%p = alloca %Missing, align 8")?.contains("unknown size")
+        let types: std.SecureMap<str, str> = std.SecureMap.new()?
+        types.insert("S", "{ i8, [3 x { ptr, i32 }], <4 x i32> }")
+        assert local_size(types, "%S, align 16") == .Some(80)
+        assert local_size(types, "{ i8, i64, i1 }, align 8") == .Some(24)
+        assert local_size(types, "[99999999999999999999 x [99999999999999999999 x i64]]") == .Some(std.u64.MAX)
+    }
+}
+
+test "names that look like the runtime do not matter, and a package is not taken for another" {
+    provide { std.sys.Random.Fixed } {
+        let odd: str = SCAN_CLEAN.replace("MARK", "br label %x").replace("app_app.is_digit", "app_app.free_trap_alloc")
+        assert scan_kinds([odd], "app.clean")? == "certified"
+        let other: str = SCAN_CLEAN.replace("MARK", "br label %x").replace("app:app.", "my_app:my_app.").replace("@blood$$app_app.", "@blood$$my_app_my_app.")
+        assert scan_kinds([other.clone()], "app.clean")? == "no such function"
+        assert scan_kinds([other], "my_app.clean")? == "certified"
+    }
+}
+
+test "a function is known by the full name, an instance of a generic one too, never by the cut symbol" {
+    provide { std.sys.Random.Fixed } {
+        let instance: str = SCAN_CLEAN.replace("MARK", "br label %x").replace("app.clean#", "app.clean#e16d20f0#").replace("@blood$$app_app.clean$$", "@blood$$app_app.cle_e16d$$")
+        assert scan_kinds([instance], "app.clean")? == "certified"
+        let nameless: str = SCAN_CLEAN.replace("MARK", "br label %x").replace("@.fn_aa11 = ", "@.other = ")
+        assert scan_kinds([nameless], "app.clean")? == "no such function"
+    }
+}
+
+test "a private name of one file is not the same name of another" {
+    provide { std.sys.Random.Fixed } {
+        let calls: str = SCAN_CLEAN.replace("MARK", "call void @helper()")
+        let mine: str = "$calls\ndefine internal void @helper() {\n  ret void\n}\n"
+        let theirs: str = "define internal void @helper() {\n  call void %fp()\n  ret void\n}\n"
+        assert scan_kinds([mine, theirs.clone()], "app.clean")? == "certified"
+        assert scan_kinds([calls.clone(), theirs.clone()], "app.clean")? == "unknown symbol helper"
+        assert scan_kinds([calls, theirs.replace("internal ", "hidden ")], "app.clean")? == "call through a pointer"
+    }
+}
+
+test "code that is cut or has an unknown shape is refused" {
+    provide { std.sys.Random.Fixed } {
+        let cut: str = SCAN_CLEAN.replace("  ret i1 %r_0\n}\n", "")
+        let half: Option<str> = try scan_kinds([cut], "app.clean")
+        assert half.is_none()
+        let new: Option<str> = try scan_kinds(["$SCAN_CLEAN\nsomething new"], "app.clean")
+        assert new.is_none()
+        assert scan_manifest("schema: b2.seed.ir.v1\ntarget: x\n0000-a.ll 12 ff\n").is_some()
+        assert scan_manifest("schema: b2.seed.ir.v2\ntarget: x\n0000-a.ll 12 ff\n").is_none()
+        assert scan_manifest("schema: b2.seed.ir.v1\n../a.ll 12 ff\n").is_none()
+        assert scan_manifest("").is_none()
+    }
+}
+
+test "the certificate carries its limits, and lines appear only for checks of the same kind" {
+    let clean = ScanResult { findings: [], functions: 2, stack: 8, narrows: ["app.narrow"] }
+    let text: str = scan_report("app.clean", "x86_64", clean, ScanSites { defs: [] }, 20)
+    for part in ["certified: ", "this holds only", "stack left", "built for x86_64", "loop can still run", "`unsafe`", "app.narrow"] { assert text.contains(part) }
+    let index = ScanSite { file: "a.blood", line: 6, what: "Index", proved: false, located: true }
+    let sum = ScanSite { file: "a.blood", line: 9, what: "int_add", proved: false, located: true }
+    let sites = ScanSites { defs: [ScanDef { name: "app.pick", sites: [index, sum] }] }
+    let found = ScanFinding { kind: "index out of range", ends: true, chain: ["app.far", "app.pick"], at: "app.pick" }
+    let bad: str = scan_report("app.far", "x86_64", ScanResult { findings: [found], functions: 2, stack: 8, narrows: [] }, sites, 20)
+    assert bad.starts_with("not certified: ") && bad.contains("in app.pick at a.blood:6\n    app.far > app.pick\n")
+}

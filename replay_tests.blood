@@ -1,0 +1,32 @@
+namespace node2blood
+
+priv const LOG: str = r#"1.2.3.4 - - [28/Dec/2026:10:00:00 +0100] "GET /p/ana%20maria?x=1 HTTP/1.1" 200 12 "-" "UA /x"
+1.2.3.4 - - [28/Dec/2026:10:00:01 +0100] "POST /pay HTTP/1.1" 200 12 "-" "UA"
+/bare
+/bare
+not a path
+"#
+
+test "a log gives its reads once, with spaces and parameters as they were asked" {
+    provide { std.sys.Random.Fixed } {
+        assert paths_of(LOG)? == ["/p/ana%20maria?x=1", "/bare"]
+    }
+}
+
+test "a missing page, another body and a cut body are differences" {
+    assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("abc").view_of()) is .None
+    assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("abX").view_of()) == .Some("parts at byte 2: 'c' / 'X'")
+    assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("ab").view_of()) == .Some("parts at byte 2: 'c' / ''")
+    let ignored: Vec<str> = ["date"]
+    let good = http.ClientResponse { status: 200 }
+    assert gaps(good, http.ClientResponse { status: 200 }, ignored).is_empty()
+    assert gaps(good, http.ClientResponse { status: 404 }, ignored).len() == 1
+}
+
+test "what the old service changes by itself does not hide a missing page" {
+    let own: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '1'" }]
+    let seen: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '2'" }, Gap { part: "status", why: "200 / 404" }]
+    let .Differs(why) = judge(seen, own) else { assert false; return }
+    assert why == "status 200 / 404"
+    let .Unstable(_) = judge(own, own) else { assert false; return }
+}

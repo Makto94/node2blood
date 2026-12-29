@@ -1,0 +1,98 @@
+/// `node2blood scan`: how many bytes a type of the emitted code takes on a 64-bit machine.
+namespace node2blood
+
+/// A type read from its text: its size, its alignment, and where the text goes on.
+@derive(Copy)
+priv struct SizeOf { size: u64, align: u64, end: u64 }
+
+priv const SIZE_NESTING: u64 = 24
+
+/// Bytes of `alloca <local>`, rounded up to 8. `None` for a shape or a type it does not know, or a size decided at run time.
+pub fn local_size(types: std.SecureMap<str, str>, local: str) -> Option<u64> {
+    let .Some(one) = size_at(types, local, 0, 0) else { return .None }
+    let rest: str = ir_text(ir_span(local, one.end, local.len()))
+    if !rest.is_empty() && !rest.starts_with(", align ") { return .None }
+    .Some(size_round(one.size, 8))
+}
+
+priv fn size_round(size: u64, align: u64) -> u64 {
+    let step: u64 = std.num.max(align, 1)
+    let over: u64 = size % step
+    if over == 0 { size } else { std.u64.saturating_add(size, std.u64.saturating_sub(step, over)) }
+}
+
+priv fn size_spaces(text: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while ir_byte(text, i) == ' ' { i = ir_next(i) }
+    i
+}
+
+/// The decimal number at `at` and where it ends; `None` when there is no number.
+priv fn size_number(text: [u8], at: u64) -> Option<SizeOf> {
+    let i: u64 = at
+    let n: u64 = 0
+    while ir_byte(text, i) >= '0' && ir_byte(text, i) <= '9' {
+        n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), std.u64.saturating_sub(ir_byte(text, i).to_u64(), 48))
+        i = ir_next(i)
+    }
+    if i == at { .None } else { .Some(SizeOf { size: n, align: 1, end: i }) }
+}
+
+priv fn size_plain(bytes: u64, end: u64) -> Option<SizeOf> {
+    .Some(SizeOf { size: bytes, align: std.num.max(bytes, 1), end })
+}
+
+/// The type whose text starts at `from`.
+priv fn size_at(types: std.SecureMap<str, str>, text: [u8], from: u64, nesting: u64) -> Option<SizeOf> {
+    if nesting > SIZE_NESTING { return .None }
+    let at: u64 = size_spaces(text, from)
+    let here: [u8] = ir_span(text, at, text.len())
+    let first: u8 = ir_byte(text, at)
+    if first == '{' { return size_struct(types, text, ir_next(at), nesting) }
+    if first == '[' || first == '<' { return size_row(types, text, at, nesting) }
+    if first == '%' {
+        let end: u64 = ir_name_end(text, ir_next(at))
+        let .Some(shape) = types.get_view(ir_name(text, ir_next(at), end)) else { return .None }
+        let .Some(named) = size_at(types, shape, 0, ir_next(nesting)) else { return .None }
+        return .Some(SizeOf { size: named.size, align: named.align, end })
+    }
+    if first == 'i' {
+        let .Some(bits) = size_number(text, ir_next(at)) else { return .None }
+        let bytes: u64 = 1
+        while bytes < 1024 && std.u64.saturating_mul(bytes, 8) < bits.size { bytes = std.u64.saturating_mul(bytes, 2) }
+        return size_plain(bytes, bits.end)
+    }
+    for (name, bytes) in [("ptr", 8u64), ("double", 8), ("float", 4), ("half", 2)] {
+        if std.bytes.starts_with(here, name) { return size_plain(bytes, std.u64.saturating_add(at, name.len())) }
+    }
+    .None
+}
+
+/// `{ T, T }`, from right after the brace.
+priv fn size_struct(types: std.SecureMap<str, str>, text: [u8], from: u64, nesting: u64) -> Option<SizeOf> {
+    let size: u64 = 0
+    let align: u64 = 1
+    let at: u64 = size_spaces(text, from)
+    while ir_byte(text, at) != '}' {
+        let .Some(field) = size_at(types, text, at, ir_next(nesting)) else { return .None }
+        size = std.u64.saturating_add(size_round(size, field.align), field.size)
+        align = std.num.max(align, field.align)
+        at = size_spaces(text, field.end)
+        if ir_byte(text, at) == ',' { at = ir_next(at) } else if ir_byte(text, at) != '}' { return .None }
+        at = size_spaces(text, at)
+    }
+    .Some(SizeOf { size: size_round(size, align), align, end: ir_next(at) })
+}
+
+/// `[N x T]` or `<N x T>`, from its bracket.
+priv fn size_row(types: std.SecureMap<str, str>, text: [u8], from: u64, nesting: u64) -> Option<SizeOf> {
+    let .Some(count) = size_number(text, ir_next(from)) else { return .None }
+    let start: u64 = std.u64.saturating_add(count.end, 3)
+    if !std.bytes.eq(ir_span(text, count.end, start), " x ") { return .None }
+    let .Some(one) = size_at(types, text, start, ir_next(nesting)) else { return .None }
+    let size: u64 = std.u64.saturating_mul(count.size, one.size)
+    let vector: bool = ir_byte(text, from) == '<'
+    if ir_byte(text, one.end) != (if vector { '>' } else { ']' }) { return .None }
+    let align: u64 = if vector { std.num.max(std.num.min(size, 64), 1) } else { one.align }
+    .Some(SizeOf { size: size_round(size, align), align, end: ir_next(one.end) })
+}

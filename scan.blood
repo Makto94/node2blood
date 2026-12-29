@@ -1,0 +1,227 @@
+/// `node2blood scan`: can this function reach something that ends the process?
+/// The answer is read from the code the compiler emits. It says "certified" only when it followed everything.
+namespace node2blood
+
+/// `node2blood scan [--entry NAME] [--ir DIR] [--stack BYTES] PACKAGE FUNCTION`
+@derive(cli.Command)
+pub struct Scan {
+    @cli.Command(help: "The program to build when the package names none, for example app.main", default: "")
+    entry: str,
+    @cli.Command(help: "Read the code already written here by `blood build --emit ir -o DIR` instead of building", default: "")
+    ir: str,
+    @cli.Command(help: "Bytes of local variables allowed on the deepest chain of calls", default: "65536")
+    stack: u64,
+    @cli.Command(help: "How many problems to print", default: "20")
+    limit: u64,
+    @cli.Command(help: "How long to wait for the compiler, in seconds", default: "600")
+    timeout: u64,
+    @cli.Command(positional: true, help: "The folder of the package")
+    package: str,
+    @cli.Command(positional: true, help: "The function to start from, for example app.read_order")
+    function: str,
+}
+
+/// What the compiler says about one check of the source (`blood --json profile --prove`).
+@derive(std.Json)
+pub struct ScanSite { file: str, line: u64, what: str, proved: bool, located: bool }
+
+@derive(std.Json)
+pub struct ScanDef { name: str, sites: Vec<ScanSite> }
+
+@derive(std.Json)
+pub struct ScanSites { defs: Vec<ScanDef> }
+
+priv struct ScanShard { name: str, size: u64 }
+
+priv struct ScanManifest { target: str, shards: Vec<ScanShard> }
+
+/// The only layout of the emitted code this program was tried on.
+priv const SCAN_SCHEMA: str = "b2.seed.ir.v1"
+
+/// The most that one emitted file can weigh.
+priv const SCAN_MAX_FILE: u64 = 1_073_741_824
+
+priv fn scan_error(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("node2blood: $what") }
+
+/// 0 only with a certificate, 1 when there is none, 2 when nothing could be read.
+pub fn scan(args: Scan) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    if !args.ir.is_empty() { return scan_dir(args, args.ir)? }
+    let tmp = std.r#test.TempDir.with_prefix("node2blood-scan-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir: str = std.path.join(std.r#test.TempDir.path(tmp), "ir")
+    let build: Vec<str> = ["build"]
+    if !args.entry.is_empty() { build.push(args.entry.clone()) }
+    for word in ["--emit", "ir", "-o"] { build.push(word.clone()) }
+    build.push(dir.clone())
+    let .Some(_) = scan_blood(args, build) else { return 2 }
+    scan_dir(args, dir)?
+}
+
+/// Runs the compiler in the package and gives what it prints; `None`, already explained, when it fails.
+priv fn scan_blood(args: Scan, words: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("blood")
+    cmd.args = words.clone()
+    cmd.cwd = args.package.clone()
+    cmd.timeout_ns = std.u64.saturating_mul(std.num.max(args.timeout, 1), 1_000_000_000)
+    let done = std.sys.run_bytes(cmd, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            scan_error("blood ${words.get_cloned(0) ?? ""} in ${args.package}: $kind")
+            return .None
+        }
+    }
+    let said: str = std.text.from_utf8_lossy(done.stdout.view_of())
+    if done.status == (std.sys.Exit.Code { code: 0 }) && !done.truncated { return .Some(said) }
+    let why: str = std.text.from_utf8_lossy(done.stderr.view_of())
+    scan_error("blood ${words.get_cloned(0) ?? ""} in ${args.package} failed\n${said}${why}")
+    .None
+}
+
+/// The list the compiler leaves next to the code. `None` when the layout is another one.
+priv fn scan_manifest(text: str) -> Option<ScanManifest> {
+    let out = ScanManifest { target: "", shards: [] }
+    let known: bool = false
+    for line in text.lines() {
+        if line.trim() == "schema: $SCAN_SCHEMA" { known = true }
+        if line.starts_with("target: ") { out.target = line.replace("target: ", "").trim().clone() }
+        let words: Vec<str> = []
+        for w in line.trim().split(" ") { words.push(w.clone()) }
+        let name: str = words.get_cloned(0) ?? ""
+        if !name.ends_with(".ll") { continue }
+        if name.contains("/") || name.contains("\\") { return .None }
+        let size: u64 = std.num.parse_u64(words.get_cloned(1) ?? "") catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        out.shards.push(ScanShard { name, size })
+    }
+    if known && !out.shards.is_empty() { .Some(out) } else { .None }
+}
+
+/// Reads every file of the list, whole, or gives nothing: with a missing piece there is no certificate.
+priv fn scan_read(dir: str, manifest: ScanManifest) -> Option<ScanCode> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let code: ScanCode = ScanCode.empty()?
+    let number: u64 = 0
+    for shard in manifest.shards {
+        number = std.u64.saturating_add(number, 1)
+        let text = std.sys.Fs.read_regular_bounded(std.path.join(dir, shard.name), SCAN_MAX_FILE) catch {
+            std.sys.IoError { kind, path } => {
+                scan_error("$path: $kind")
+                return .None
+            }
+        }
+        if text.len() != shard.size {
+            scan_error("${shard.name} is ${text.len()} bytes, the list says ${shard.size}")
+            return .None
+        }
+        scan_unit(mut code, text.view_of(), number) catch {
+            ScanUnreadable { what } => {
+                scan_error("${shard.name}: unknown shape: $what")
+                return .None
+            }
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+    }
+    .Some(code)
+}
+
+priv fn scan_dir(args: Scan, dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let list = std.sys.Fs.read_regular_bounded(std.path.join(dir, "MANIFEST.txt"), SCAN_MAX_FILE) catch {
+        std.sys.IoError { kind, path } => {
+            scan_error("$path: $kind")
+            return 2
+        }
+    }
+    let .Some(manifest) = scan_manifest(std.text.from_utf8_lossy(list.view_of())) else {
+        scan_error("$dir does not hold code emitted by a compiler this program knows ($SCAN_SCHEMA)")
+        return 2
+    }
+    let .Some(code) = scan_read(dir, manifest)? else { return 2 }
+    let roots: Vec<str> = scan_roots(code, args.function)
+    if roots.is_empty() {
+        scan_error("${args.function} is not in the emitted code: check the name, and that the program reaches it")
+        return 2
+    }
+    let result: ScanResult = scan_walk(code, roots, args.stack)?
+    let sites: ScanSites = if result.findings.is_empty() { ScanSites { defs: [] } } else { scan_sites(args) }
+    std.sys.Stdio.write_out(scan_report(args.function, manifest.target, result, sites, args.limit))?
+    if result.findings.is_empty() { 0 } else { 1 }
+}
+
+/// Files and lines of the checks of the package. Without them the answer is the same, only less precise.
+priv fn scan_sites(args: Scan) -> ScanSites needs { std.sys.Process, std.sys.Stdio } {
+    let package: str = args.function.split(".").get_cloned(0) ?? ""
+    let .Some(text) = scan_blood(args, ["--json", "profile", "--prove", package]) else { return ScanSites { defs: [] } }
+    std.json.decode<ScanSites>(text) catch {
+        std.json.Bad { .. } => {
+            scan_error("the compiler did not give files and lines")
+            ScanSites { defs: [] }
+        }
+    }
+}
+
+/// Whether a check of the source is of the kind that was found.
+priv fn scan_same_kind(kind: str, what: str) -> bool {
+    let divides: bool = what == "int_div" || what == "int_rem"
+    let shifts: bool = what.starts_with("int_sh")
+    if kind == "division by zero" { return divides }
+    if kind == "shift too large" { return shifts }
+    if kind == "number too large" { return what.starts_with("int_") && !divides && !shifts }
+    kind == "index out of range" && !what.starts_with("int_")
+}
+
+/// ` at file:line, file:line`, or nothing when the compiler does not say.
+priv fn scan_lines(sites: ScanSites, kind: str, at: str) -> str {
+    let places: Vec<str> = []
+    for def in sites.defs {
+        if def.name != at { continue }
+        for s in def.sites {
+            let place: str = "${s.file}:${s.line}"
+            if s.proved || !s.located || !scan_same_kind(kind, s.what) || places.contains(place) { continue }
+            places.push(place)
+        }
+    }
+    if places.is_empty() { "" } else { " at ${std.text.join(places, ", ")}" }
+}
+
+priv fn scan_problem(f: ScanFinding, sites: ScanSites) -> str {
+    let last: str = f.chain.get_cloned(std.u64.saturating_sub(f.chain.len(), 1)) ?? ""
+    let holder: str = if f.at.is_empty() { last } else { f.at.clone() }
+    "  ${f.kind}, in $holder${scan_lines(sites, f.kind, holder)}\n    ${std.text.join(f.chain, " > ")}\n"
+}
+
+/// What the user reads. The limits of a certificate are part of it.
+pub fn scan_report(function: str, target: str, result: ScanResult, sites: ScanSites, limit: u64) -> str {
+    let out: Vec<str> = []
+    let count: u64 = result.findings.len()
+    if count == 0 {
+        out.push("certified: nothing that $function reaches ends the process\n")
+        out.push("  ${result.functions} functions followed to the end, ${result.stack} bytes of local variables on the deepest chain\n")
+        out.push("this holds only\n")
+        out.push("  for this source and this compiler, built for $target: scan again when one of them changes\n")
+        out.push("  while there is stack left: the bytes are counted before optimization, so leave several times as much\n")
+        out.push("  for the end of the process: a loop can still run for ever and a result can still be wrong\n")
+        out.push("  without `unsafe` on the way: a wrong pointer ends the process and leaves no trace here\n")
+    } else {
+        // What surely ends the process comes first.
+        let surely: Vec<str> = []
+        let doubts: Vec<str> = []
+        for f in result.findings {
+            let text: str = scan_problem(f, sites)
+            if surely.contains(text) || doubts.contains(text) { continue }
+            if f.ends { surely.push(text) } else { doubts.push(text) }
+        }
+        let ends: u64 = surely.len()
+        let open: u64 = doubts.len()
+        out.push("not certified: $function; checks that end the process: $ends, things that cannot be followed: $open\n")
+        for text in doubts { surely.push(text.clone()) }
+        for i in 0..surely.len() { if i < limit { out.push(surely.get_cloned(i) ?? "") } }
+        if surely.len() > limit { out.push("  and ${std.u64.saturating_sub(surely.len(), limit)} more (--limit)\n") }
+        out.push("recursion, calls through a pointer, heap memory and unknown symbols never get a certificate\n")
+    }
+    let narrows: Vec<str> = []
+    for name in result.narrows { if !name.starts_with("std.") && !narrows.contains(name) { narrows.push(name.clone()) } }
+    if !narrows.is_empty() {
+        out.push("not a way to end the process, but a number that does not fit a smaller type changes in silence, in ${std.text.join(narrows, ", ")}\n")
+    }
+    std.text.join(out, "")
+}

@@ -1,0 +1,354 @@
+/// `node2blood scan`, first part: reads the LLVM code that `blood build --emit ir` writes.
+/// Every shape it does not know becomes a doubt, never a pass.
+namespace node2blood
+
+/// One reason why a function gets no certificate.
+@derive(std.Eq)
+pub struct ScanFault {
+    kind: str,
+    /// True for a check that ends the process, false for something the scan cannot follow.
+    ends: bool,
+    /// The function whose source holds the check; empty when the code does not name it.
+    at: str,
+}
+
+/// A function or a constant of the emitted code.
+pub struct ScanNode {
+    body: bool,
+    /// Every symbol it names, called or not.
+    refs: Vec<str>,
+    faults: Vec<ScanFault>,
+    /// The type of each local variable, as written after `alloca`.
+    locals: Vec<str>,
+    /// It turns a number into a smaller type.
+    narrows: bool,
+}
+
+/// All the emitted code. A private symbol of file 3 is under `#3 name`, a public one under its name.
+pub struct ScanCode {
+    nodes: std.SecureMap<str, ScanNode>,
+    bodies: Vec<str>,
+    types: std.SecureMap<str, str>,
+    /// From the hash inside a check's label to the function that holds the check.
+    owners: std.SecureMap<str, str>,
+}
+
+/// The code has a shape this program does not know, or it is cut.
+pub struct ScanUnreadable { what: str }
+
+priv struct IrEntry { key: str, node: ScanNode }
+
+priv struct IrUnit {
+    tag: str,
+    privates: std.SecureMap<str, bool>,
+    entries: Vec<IrEntry>,
+    open: Option<IrEntry>,
+    /// Square brackets still open: the line goes on with the same instruction.
+    depth: u64,
+    /// The last instruction was a check that ends the process.
+    ended: bool,
+}
+
+priv enum IrCallee { Symbol(str), Pointer, Assembly, Unreadable }
+
+priv const IR_OPS: str = " ret br switch add sub mul udiv sdiv urem srem shl lshr ashr and or xor fneg fadd fsub fmul fdiv frem extractelement insertelement shufflevector extractvalue insertvalue load store fence cmpxchg atomicrmw getelementptr trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast icmp fcmp phi select freeze "
+
+priv fn ir_node(body: bool) -> ScanNode {
+    ScanNode { body, refs: [], faults: [], locals: [], narrows: false }
+}
+
+pub fn ScanCode.empty() -> ScanCode needs { std.sys.Random } fails { std.sys.IoError } {
+    ScanCode { nodes: std.SecureMap.new()?, bodies: [], types: std.SecureMap.new()?, owners: std.SecureMap.new()? }
+}
+
+/// The byte at `i`, 0 past the end: with `ir_span`, the only place that indexes the code.
+priv fn ir_byte(code: [u8], i: u64) -> u8 {
+    if i < code.len() { code[i] } else { 0 }
+}
+
+priv fn ir_span(code: [u8], from: u64, to: u64) -> [u8] from { code } {
+    let end: u64 = std.num.min(to, code.len())
+    let start: u64 = std.num.min(from, end)
+    code[start..end]
+}
+
+priv fn ir_text(code: [u8]) -> str {
+    std.text.from_utf8_slice(code) catch { std.Malformed { .. } => "?" }
+}
+
+priv fn ir_next(i: u64) -> u64 { std.u64.saturating_add(i, 1) }
+
+/// The first `b` from `from` on, or the end.
+priv fn ir_find(code: [u8], from: u64, b: u8) -> u64 {
+    match std.bytes.find_byte_opt(ir_span(code, from, code.len()), b) {
+        .Some(i) => std.u64.saturating_add(from, i),
+        .None => code.len(),
+    }
+}
+
+priv fn ir_name_byte(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '.' || b == '$' || b == '-'
+}
+
+/// The end of the name that starts at `at`, right after `@` or `%`; quotes included.
+priv fn ir_name_end(code: [u8], at: u64) -> u64 {
+    if ir_byte(code, at) == '"' { return ir_next(ir_find(code, ir_next(at), '"')) }
+    let i: u64 = at
+    while ir_name_byte(ir_byte(code, i)) { i = ir_next(i) }
+    i
+}
+
+priv fn ir_name(code: [u8], at: u64, end: u64) -> str {
+    if ir_byte(code, at) != '"' { return ir_text(ir_span(code, at, end)) }
+    ir_text(ir_span(code, ir_next(at), std.u64.saturating_sub(end, 1)))
+}
+
+/// Adds the symbols a line names, follows its square brackets, and gives where its comment starts.
+priv fn ir_refs(code: [u8], mut refs: Vec<str>, mut depth: u64) -> u64 {
+    let i: u64 = 0
+    while i < code.len() {
+        let b: u8 = ir_byte(code, i)
+        if b == ';' { return i }
+        if b == '@' {
+            let end: u64 = ir_name_end(code, ir_next(i))
+            refs.push(ir_name(code, ir_next(i), end))
+            i = end
+            continue
+        }
+        if b == '"' {
+            i = ir_next(ir_find(code, ir_next(i), '"'))
+            continue
+        }
+        if b == '[' { depth = std.u64.saturating_add(depth, 1) }
+        if b == ']' { depth = std.u64.saturating_sub(depth, 1) }
+        i = ir_next(i)
+    }
+    i
+}
+
+/// What a `call` calls. The callee is the only name with a parenthesis right after it.
+priv fn ir_callee(code: [u8]) -> IrCallee {
+    let i: u64 = 0
+    while i < code.len() {
+        let b: u8 = ir_byte(code, i)
+        if b == '"' {
+            i = ir_next(ir_find(code, ir_next(i), '"'))
+            continue
+        }
+        if b == ' ' && std.bytes.starts_with(ir_span(code, i, code.len()), " asm ") { return .Assembly }
+        if b == '@' || b == '%' {
+            let end: u64 = ir_name_end(code, ir_next(i))
+            if ir_byte(code, end) == '(' {
+                return if b == '@' { .Symbol(ir_name(code, ir_next(i), end)) } else { .Pointer }
+            }
+            i = end
+            continue
+        }
+        i = ir_next(i)
+    }
+    .Unreadable
+}
+
+/// The function named by a check's label, `.site_.fn_<hash>_<number>`: its hash.
+priv fn ir_site(refs: Vec<str>) -> str {
+    for r in refs {
+        if !r.starts_with(".site_.fn_") { continue }
+        let tail: str = r.replace(".site_.fn_", "")
+        let cut: u64 = tail.rfind("_") catch { std.NotFound { .. } => return tail }
+        return tail[..cut].clone()
+    }
+    ""
+}
+
+/// The kind of end behind a runtime symbol, `None` when the symbol does not end the process by itself.
+pub fn scan_ending(name: str) -> Option<str> {
+    if name == "__blood_blame" || name == "__blood_fail_report" { return .Some("failure nobody catches") }
+    if name.starts_with("llvm.") && name.contains("trap") { return .Some("trap") }
+    if !name.starts_with("__blood_trap_") { return .None }
+    let kind: str = name.replace("__blood_trap_", "")
+    .Some(match kind {
+        "bounds" => "index out of range",
+        "bounds_check" => "index out of range",
+        "integer_overflow" => "number too large",
+        "overflow_among" => "number too large",
+        "division_by_zero" => "division by zero",
+        "shift_out_of_bounds" => "shift too large",
+        "utf8_boundary" => "text cut inside a character",
+        "requires_violation" => "broken requires",
+        "ensures_violation" => "broken ensures",
+        "assertion_failed" => "failed assert",
+        _ => kind.replace("_", " "),
+    })
+}
+
+priv fn ir_doubt(mut node: ScanNode, kind: str) {
+    let fault = ScanFault { kind: kind.clone(), ends: false, at: "" }
+    if !node.faults.contains(fault) { node.faults.push(fault) }
+}
+
+/// Reads a call; true when it is a check that ends the process.
+priv fn ir_call(mut node: ScanNode, code: [u8], refs: Vec<str>) -> bool {
+    match ir_callee(code) {
+        .Symbol(name) => {
+            let .Some(kind) = scan_ending(name) else { return false }
+            let fault = ScanFault { kind, ends: true, at: ir_site(refs) }
+            if !node.faults.contains(fault) { node.faults.push(fault) }
+            return true
+        }
+        .Pointer => { ir_doubt(mut node, "call through a pointer") }
+        .Assembly => { ir_doubt(mut node, "inline assembly") }
+        .Unreadable => { ir_doubt(mut node, "call that cannot be read") }
+    }
+    false
+}
+
+/// The instruction without its result and its tail mark.
+priv fn ir_instruction(code: [u8]) -> [u8] from { code } {
+    let from: u64 = 0
+    if ir_byte(code, 0) == '%' { from = std.u64.saturating_add(ir_name_end(code, 1), 3) }
+    let rest: [u8] = ir_span(code, from, code.len())
+    for mark in ["tail ", "musttail ", "notail "] {
+        if std.bytes.starts_with(rest, mark) { return ir_span(rest, mark.len(), rest.len()) }
+    }
+    rest
+}
+
+priv fn ir_read(mut node: ScanNode, mut ended: bool, code: [u8], refs: Vec<str>) {
+    let line: [u8] = ir_instruction(code)
+    let cut: u64 = ir_find(line, 0, ' ')
+    let op: str = ir_text(ir_span(line, 0, cut))
+    let after_end: bool = ended
+    ended = false
+    if op == "call" || op == "invoke" {
+        ended = ir_call(mut node, ir_span(line, cut, line.len()), refs)
+    } else if op == "unreachable" {
+        if !after_end { ir_doubt(mut node, "point the compiler calls unreachable") }
+    } else if op == "alloca" {
+        node.locals.push(ir_text(ir_span(line, ir_next(cut), line.len())))
+    } else if !IR_OPS.contains(" $op ") {
+        ir_doubt(mut node, "unknown instruction $op")
+    }
+    if op == "trunc" && !std.bytes.ends_with(line, " to i1") { node.narrows = true }
+}
+
+priv fn ir_inside(mut unit: IrUnit, mut entry: IrEntry, line: [u8]) {
+    let going_on: bool = unit.depth != 0
+    let refs: Vec<str> = []
+    let end: u64 = ir_refs(line, mut refs, mut unit.depth)
+    let code: [u8] = std.bytes.trim_ascii(ir_span(line, 0, end))
+    let label: bool = std.bytes.ends_with(code, ":")
+    if !going_on && !label && !code.is_empty() {
+        ir_read(mut entry.node, mut unit.ended, code, refs)
+    }
+    for r in refs {
+        // A check that is called is already a fault; anything else named is followed.
+        if unit.ended && scan_ending(r).is_some() { continue }
+        if !entry.node.refs.contains(r) { entry.node.refs.push(r.clone()) }
+    }
+}
+
+/// `name` as it is known in the whole code.
+priv fn ir_key(unit: IrUnit, name: str) -> str {
+    if unit.privates.contains(name) { "${unit.tag} $name" } else { name.clone() }
+}
+
+priv fn ir_private(words: str) -> bool {
+    " $words ".contains(" internal ") || " $words ".contains(" private ")
+}
+
+/// `@.fn_<hash> = … c"package:name#hash\00"`: who the hash belongs to.
+priv fn ir_owner(mut code: ScanCode, name: str, value: str) {
+    if !name.starts_with(".fn_") { return }
+    let parts: Vec<str> = []
+    for p in value.split("\"") { parts.push(p.clone()) }
+    let .Some(text) = parts.get_cloned(1) else { return }
+    let full: str = text.split("#").get_cloned(0) ?? ""
+    let plain: str = full.split(":").get_cloned(1) ?? full.clone()
+    code.owners.insert(name.replace(".fn_", ""), plain)
+}
+
+/// A line outside the functions: a constant, a type, the start of a function, or something without code.
+priv fn ir_outside(mut code: ScanCode, mut unit: IrUnit, line: [u8]) fails { ScanUnreadable } {
+    let first: u8 = ir_byte(line, 0)
+    let text: str = ir_text(line)
+    if first == '@' {
+        let end: u64 = ir_name_end(line, 1)
+        let name: str = ir_name(line, 1, end)
+        let value: str = ir_text(ir_span(line, std.u64.saturating_add(end, 3), line.len()))
+        if ir_private(value.split(" ").get_cloned(0) ?? "") { unit.privates.insert(name.clone(), true) }
+        let node: ScanNode = ir_node(false)
+        let depth: u64 = 0
+        let _ = ir_refs(value, mut node.refs, mut depth)
+        if " $value".contains(" ifunc ") { ir_doubt(mut node, "function chosen when the program starts") }
+        ir_owner(mut code, name, value)
+        unit.entries.push(IrEntry { key: name, node })
+    } else if text.starts_with("define ") {
+        if !text.ends_with("{") { fail ScanUnreadable { what: "a function whose first line is cut" } }
+        let at: u64 = ir_find(line, 0, '@')
+        let name: str = ir_name(line, ir_next(at), ir_name_end(line, ir_next(at)))
+        if ir_private(ir_text(ir_span(line, 0, at))) { unit.privates.insert(name.clone(), true) }
+        unit.open = .Some(IrEntry { key: name, node: ir_node(true) })
+        unit.depth = 0
+        unit.ended = false
+    } else if first == '%' {
+        let end: u64 = ir_name_end(line, 1)
+        let value: str = ir_text(ir_span(line, end, line.len()))
+        if !value.starts_with(" = type ") { fail ScanUnreadable { what: text } }
+        code.types.insert(ir_name(line, 1, end), value.replace(" = type ", ""))
+    } else if !ir_silent(text) {
+        fail ScanUnreadable { what: text }
+    }
+}
+
+/// Lines that hold no code.
+priv fn ir_silent(line: str) -> bool {
+    if line.is_empty() { return true }
+    for start in [";", "!", "$$", "declare ", "attributes ", "target ", "source_filename "] {
+        if line.starts_with(start) { return true }
+    }
+    false
+}
+
+/// Adds one emitted file to the code.
+pub fn scan_unit(mut code: ScanCode, text: [u8], number: u64) needs { std.sys.Random } fails { ScanUnreadable, std.sys.IoError } {
+    let unit = IrUnit { tag: "#$number", privates: std.SecureMap.new()?, entries: [], open: .None, depth: 0, ended: false }
+    let at: u64 = 0
+    while at < text.len() {
+        let end: u64 = ir_find(text, at, '\n')
+        let line: [u8] = std.bytes.trim_ascii_end(ir_span(text, at, end))
+        at = ir_next(end)
+        match std.mem.replace(mut unit.open, .None) {
+            .None => { ir_outside(mut code, mut unit, line)? }
+            .Some(entry) => {
+                if std.bytes.eq(line, "}") {
+                    unit.entries.push(entry)
+                    continue
+                }
+                ir_inside(mut unit, mut entry, line)
+                unit.open = .Some(entry)
+            }
+        }
+    }
+    if unit.open.is_some() { fail ScanUnreadable { what: "a function without its end" } }
+    for entry in unit.entries { ir_keep(mut code, unit, entry) }
+}
+
+/// The same function can be in two files: what both name and both risk is kept, its locals once.
+priv fn ir_keep(mut code: ScanCode, unit: IrUnit, entry: IrEntry) {
+    let key: str = ir_key(unit, entry.key)
+    let kept: ScanNode = code.nodes.get_cloned(key) ?? ir_node(false)
+    if entry.node.body && !kept.body {
+        code.bodies.push(key.clone())
+        kept.body = true
+        kept.locals = entry.node.locals.clone()
+    }
+    for r in entry.node.refs {
+        let full: str = ir_key(unit, r)
+        if !kept.refs.contains(full) { kept.refs.push(full) }
+    }
+    for f in entry.node.faults {
+        if !kept.faults.contains(f) { kept.faults.push(f.clone()) }
+    }
+    kept.narrows = kept.narrows || entry.node.narrows
+    code.nodes.insert(key, kept)
+}

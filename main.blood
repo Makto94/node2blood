@@ -1,0 +1,81 @@
+/// `node2blood`: replace a running service with one written in Blood, and be able to go back.
+namespace node2blood
+
+/// `node2blood replay --old URL --new URL [--ignore a,b] [--limit N] FILE`
+@derive(cli.Command)
+pub struct Replay {
+    @cli.Command(help: "The service that works today, for example http://127.0.0.1:3000")
+    old: str,
+    @cli.Command(help: "The service that replaces it")
+    new: str,
+    @cli.Command(help: "Headers that may differ, separated by commas", default: "date,server,connection,keep-alive,transfer-encoding,content-length,x-powered-by")
+    ignore: str,
+    @cli.Command(help: "At most this many addresses, 0 for all", default: "0")
+    limit: u64,
+    @cli.Command(help: "How long to wait for one answer, in milliseconds", default: "10000")
+    timeout: u64,
+    @cli.Command(positional: true, help: "A list of paths or an access log")
+    file: str,
+}
+
+priv const USAGE: str = "node2blood scan PACKAGE FUNCTION\nnode2blood replay --old URL --new URL FILE\n"
+
+/// 0 when every address agrees, 1 when one differs or stays silent or nothing was compared, 2 for a wrong command.
+pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let text: str = std.sys.Fs.read_text(args.file) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("node2blood: ${args.file} is not UTF-8 text")
+            return 2
+        }
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("node2blood: ${args.file}: $kind")
+            return 2
+        }
+    }
+    let ignored: Vec<str> = []
+    for name in args.ignore.split(",") { ignored.push(name.trim().lower()) }
+    let plan = ReplayPlan { old: args.old.clone(), new: args.new.clone(), ignored, timeout_ms: args.timeout }
+    let same: u64 = 0
+    let wrong: u64 = 0
+    let unstable: u64 = 0
+    let asked: u64 = 0
+    for path in paths_of(text)? {
+        if args.limit != 0 && asked >= args.limit { break }
+        asked = std.u64.saturating_add(asked, 1)
+        match compare(plan, path) {
+            .Same => { same = std.u64.saturating_add(same, 1) }
+            .Unstable(why) => {
+                unstable = std.u64.saturating_add(unstable, 1)
+                std.sys.Stdio.write_out("unstable $path  $why\n")?
+            }
+            .Differs(why) => {
+                wrong = std.u64.saturating_add(wrong, 1)
+                std.sys.Stdio.write_out("differs  $path  $why\n")?
+            }
+            .Silent(why) => {
+                wrong = std.u64.saturating_add(wrong, 1)
+                std.sys.Stdio.write_out("silent   $path  $why\n")?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("$asked asked: $same same, $wrong different or silent, $unstable unstable by themselves\n")?
+    if wrong != 0 || same == 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let args: Vec<str> = std.os.args()
+        let command: str = args.get_cloned(0) ?? ""
+        if command != "replay" && command != "scan" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let rest: Vec<str> = args.view_of()[1..].to_vec()
+        try {
+            if command == "scan" { scan(cli.parse<Scan>(rest)?)? } else { replay(cli.parse<Replay>(rest)?)? }
+        } catch {
+            std.sys.IoError { .. } => 1,
+            u => cli.report(u),
+        }
+    }
+}
