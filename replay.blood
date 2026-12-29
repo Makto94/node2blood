@@ -16,7 +16,7 @@ pub enum Verdict {
     Same,
     /// The new service answers something else.
     Differs(str),
-    /// The old service does not agree with itself: the address proves nothing.
+    /// The two differ only where the old service does not agree with itself: nothing is proved, good or bad.
     Unstable(str),
     /// One of the two gave no answer.
     Silent(str),
@@ -113,75 +113,26 @@ priv fn snippet(bytes: [u8], at: u64) -> str {
 pub struct Gap {
     part: str,
     why: str,
-    kind: GapKind,
 }
 
-/// How a part differs. What the old service changes alone excuses only a difference of the same kind.
-@derive(std.Eq)
-pub enum GapKind {
-    Value,
-    /// The new answer does not have it.
-    Gone,
-    /// Only the new answer has it.
-    Added,
-    /// The cookies have other names or other attributes.
-    Shape,
-}
-
-/// What a cookie promises, without what is new at every visit: its value and the date it ends. An empty value and a
-/// date of 1970 stay, because they delete the cookie.
-pub fn cookie_shape(cookie: str) -> str {
-    let kept: Vec<str> = []
-    for part in cookie.split(";") {
-        let words: Vec<str> = []
-        for w in part.split("=") { words.push(w.trim().clone()) }
-        let name: str = words.get_cloned(0) ?? ""
-        if kept.is_empty() {
-            kept.push(if (words.get_cloned(1) ?? "").is_empty() { "$name deleted" } else { name })
-        } else if name.lower() == "expires" {
-            kept.push(if part.contains("1970") { "expires in 1970" } else { "expires" })
-        } else {
-            kept.push(part.trim().lower())
-        }
-    }
-    std.text.join(kept, "; ")
-}
-
-priv fn cookie_shapes(answer: http.ClientResponse) -> Vec<str> {
-    let out: Vec<str> = []
-    for value in answer.headers.get_all("set-cookie") { out.push(cookie_shape(value)) }
-    out
-}
-
-/// Every part in which two answers disagree, the status first. A header or a body that is gone, and a cookie that
-/// changes more than its value, are parts of their own: a value the old service changes at every visit does not hide them.
+/// Every part in which two answers disagree, the status first.
 pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str>) -> Vec<Gap> {
     let out: Vec<Gap> = []
-    if old.status != new.status { out.push(Gap { part: "status", why: "${old.status} / ${new.status}", kind: .Value }) }
+    if old.status != new.status { out.push(Gap { part: "status", why: "${old.status} / ${new.status}" }) }
     for h in old.headers.entries() {
         let name: str = h.name.lower()
         if ignored.contains(name) || has_part(out, name) { continue }
         if old.headers.get_all(name) == new.headers.get_all(name) { continue }
-        let was: str = old.headers.get(name) ?? ""
-        if !new.headers.contains(name) {
-            out.push(Gap { part: name, why: "'$was' / missing", kind: .Gone })
-            continue
-        }
-        let kind: GapKind = if name == "set-cookie" && cookie_shapes(old) != cookie_shapes(new) { .Shape } else { .Value }
-        let why: str = if kind == .Shape {
-            "'${std.text.join(cookie_shapes(old), ", ")}' / '${std.text.join(cookie_shapes(new), ", ")}'"
-        } else {
-            "'$was' / '${new.headers.get(name) ?? ""}'"
-        }
-        out.push(Gap { part: name, why, kind })
+        let now: str = if new.headers.contains(name) { "'${new.headers.get(name) ?? ""}'" } else { "missing" }
+        out.push(Gap { part: name, why: "'${old.headers.get(name) ?? ""}' / $now" })
     }
     for h in new.headers.entries() {
         let name: str = h.name.lower()
         if ignored.contains(name) || old.headers.contains(name) || has_part(out, name) { continue }
-        out.push(Gap { part: name, why: "only in the new one", kind: .Added })
+        out.push(Gap { part: name, why: "only in the new one" })
     }
     if body_gap(old.body.view_of(), new.body.view_of()) is .Some(why) {
-        out.push(Gap { part: "body", why, kind: if new.body.is_empty() { .Gone } else { .Value } })
+        out.push(Gap { part: "body", why })
     }
     out
 }
@@ -191,17 +142,12 @@ priv fn has_part(list: Vec<Gap>, part: str) -> bool {
     false
 }
 
-priv fn excused(own: Vec<Gap>, seen: Gap) -> bool {
-    for g in own { if g.part == seen.part && g.kind == seen.kind { return true } }
-    false
-}
-
-/// `seen` is old against new, `own` is old against itself. A part the old service changes alone proves nothing;
-/// any other part is a difference.
+/// `seen` is old against new, `own` is old against itself. A part the old service changes alone cannot be
+/// compared, and this program does not guess: it says so. Any other part is a difference.
 pub fn judge(seen: Vec<Gap>, own: Vec<Gap>) -> Verdict {
     if seen.is_empty() { return .Same }
     for g in seen {
-        if !excused(own, g) { return .Differs("${g.part} ${g.why}") }
+        if !has_part(own, g.part) { return .Differs("${g.part} ${g.why}") }
     }
     for g in seen { return .Unstable("${g.part} ${g.why}") }
     .Same

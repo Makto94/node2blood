@@ -20,7 +20,8 @@ pub struct Replay {
 
 priv const USAGE: str = "node2blood scan PACKAGE FUNCTION\nnode2blood replay --old URL --new URL FILE\n"
 
-/// 0 when every address agrees, 1 when one differs or stays silent or nothing was compared, 2 for a wrong command.
+/// 0 only when every address agrees, 1 when one differs or stays silent or nothing was asked, 2 for a wrong command,
+/// 3 when nothing differs but some addresses could not be compared.
 pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let text: str = std.sys.Fs.read_text(args.file) catch {
         std.Malformed { .. } => {
@@ -36,7 +37,7 @@ pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Rando
     for name in args.ignore.split(",") { ignored.push(name.trim().lower()) }
     let old: str = base_of(args.old)
     let new: str = base_of(args.new)
-    if old.lower() == new.lower() {
+    if old == new {
         std.sys.Stdio.eprintln("node2blood: --old and --new are the same address: nothing to compare")
         return 2
     }
@@ -69,7 +70,12 @@ pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Rando
     if list.left_out != 0 {
         std.sys.Stdio.write_out("${list.left_out} lines of the list left out: neither a path nor a GET\n")?
     }
-    if wrong != 0 || same == 0 { 1 } else { 0 }
+    replay_exit(asked, wrong, unstable)
+}
+
+/// 0 needs every address compared and equal: what could not be compared is not good news.
+pub fn replay_exit(asked: u64, wrong: u64, unstable: u64) -> u8 {
+    if wrong != 0 || asked == 0 { 1 } else if unstable != 0 { 3 } else { 0 }
 }
 
 pub fn main() -> u8 {

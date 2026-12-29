@@ -93,11 +93,10 @@ unstable /clock  body parts at byte 0: '0' / '2'
 6 asked: 1 same, 4 different or silent, 1 unstable by themselves
 ```
 
-It compares the status, the headers and the body bytes. After a difference it asks the old service
-a second time and leaves out only the parts the old one changes by itself: a request id that is new
-every time does not hide a `404`. A header or a body that is gone, and a cookie with other attributes, are
-differences even when the old service changes their value at every visit. When nothing else differs, the
-address is reported as `unstable`. Lines of the list that are neither a path nor a `GET` are counted at the end.
+It compares the status, the headers and the body bytes. After a difference it asks the old service a
+second time. A part that the old one changes by itself, such as a request id, cannot be compared, and
+`node2blood` does not guess whether the new value is right: when nothing else differs, the address is
+`unstable`. Lines of the list that are neither a path nor a `GET` are counted at the end.
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -105,9 +104,15 @@ address is reported as `unstable`. Lines of the list that are neither a path nor
 | `--limit N` | ask at most N addresses, `0` for all | `0` |
 | `--timeout MS` | how long to wait for one answer | `10000` |
 
-Exit code `0`: at least one address was the same and none was different or silent (`unstable` ones do
-not fail the run). Exit code `1`: something differs or stays silent, or nothing matched. Exit code `2`:
-wrong command, or a list that cannot be read.
+| Exit code | Meaning |
+|---|---|
+| `0` | every address was compared and is the same |
+| `1` | something differs or stays silent, or the list had nothing to ask |
+| `2` | wrong command, or a list that cannot be read |
+| `3` | nothing differs, but some addresses are `unstable`: look at them yourself |
+
+If you have checked a header that is new at every visit, name it in `--ignore`: from then on nobody looks at it,
+not even when it is missing.
 
 ## What it does not do
 
@@ -125,9 +130,8 @@ wrong command, or a list that cannot be read.
 ## Limits
 
 - **Blood is early pre-alpha.** The language, the libraries and this tool can change or break.
-- **`unstable` means not compared.** If the old service changes the body at every request, a wrong body in
-  the new one is not seen. The same holds for the value of a header or a cookie. Read those lines, and look at
-  those pages yourself.
+- **`unstable` means not compared.** If the old service changes the body or a cookie at every request, a wrong
+  one in the new service is only shown as `unstable`, and the exit code is `3`, never `0`.
 - An answer that is larger than the HTTP library accepts is reported as `silent`, not compared.
 - `scan` knows a method of a trait by the name the compiler gives it, for example `app.Area_for_Square`.
 - The toolchain is pinned to 0.0.23.

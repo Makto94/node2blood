@@ -26,8 +26,8 @@ test "a missing page, another body and a cut body are differences" {
 }
 
 test "what the old service changes by itself does not hide a missing page" {
-    let own: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '1'", kind: .Value }]
-    let seen: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '2'", kind: .Value }, Gap { part: "status", why: "200 / 404", kind: .Value }]
+    let own: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '1'" }]
+    let seen: Vec<Gap> = [Gap { part: "x-request-id", why: "'0' / '2'" }, Gap { part: "status", why: "200 / 404" }]
     let .Differs(why) = judge(seen, own) else { assert false; return }
     assert why == "status 200 / 404"
     let .Unstable(_) = judge(own, own) else { assert false; return }
@@ -44,39 +44,6 @@ test "the mark some editors put at the start does not hide the first line, and e
 test "a slash at the end of a service is not part of its address" {
     assert base_of("http://127.0.0.1:3000/") == "http://127.0.0.1:3000"
     assert base_of(" http://127.0.0.1:3000/app// ") == "http://127.0.0.1:3000/app"
-}
-
-test "a cookie is its name and its attributes" {
-    assert cookie_shape("sid=1; HttpOnly; Secure") == cookie_shape("sid=22; httponly; secure")
-    assert cookie_shape("sid=1; HttpOnly; Secure") != cookie_shape("sid=1")
-    assert cookie_shape("sid=1; Expires=Tue, 29 Dec 2026 10:00:00 GMT") == cookie_shape("sid=1; Expires=Tue, 29 Dec 2026 10:00:01 GMT")
-    assert cookie_shape("sid=1; Expires=Tue, 29 Dec 2026 10:00:00 GMT") != cookie_shape("sid=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
-    assert cookie_shape("sid=1") != cookie_shape("sid=")
-}
-
-priv fn page(cookie: str, body: str) -> http.ClientResponse {
-    let out = http.ClientResponse { status: 200, body: std.bytes.of_str(body) }
-    if !cookie.is_empty() { out.headers.set("set-cookie", cookie) catch { _ => { assert false } } }
-    out
-}
-
-/// The verdict when the old service answers `old` and then `again`, and the new one answers `new`.
-priv fn verdict(old: http.ClientResponse, new: http.ClientResponse, again: http.ClientResponse) -> str {
-    match judge(gaps(old, new, []), gaps(old, again, [])) {
-        .Same => "same",
-        .Differs(_) => "differs",
-        .Unstable(_) => "unstable",
-        .Silent(_) => "silent",
-    }
-}
-
-test "a cookie or a body that is gone is a difference even when the old one is new at every visit" {
-    let old = page("sid=1; HttpOnly; Secure", "a1")
-    let again = page("sid=2; HttpOnly; Secure", "a2")
-    assert verdict(old, page("sid=3; HttpOnly; Secure", "a3"), again) == "unstable"
-    assert verdict(old, page("", "a1"), again) == "differs"
-    assert verdict(old, page("sid=3", "a1"), again) == "differs"
-    assert verdict(old, page("sid=3; HttpOnly; Secure", ""), again) == "differs"
 }
 
 priv fn order(old: str, new: str) -> Replay {
@@ -100,6 +67,37 @@ test "the whole command: what it asks, what it says and how it ends" {
         assert asked == ["http://old/a", "http://new/a", "http://old/a", "http://new/a", "http://old/b", "http://new/b", "http://old/b"]
         std.sys.write_text("list.txt", "nothing to ask\n")?
         assert replay(order("http://old", "http://new"))? == 1
-        assert replay(order("http://old/", "HTTP://OLD"))? == 2
+        assert replay(order("http://old/", "http://old"))? == 2
     }
+}
+
+/// How the command ends when the old service answers with `first` and then `again`, and the new one with `new`.
+priv fn ends(first: http.ClientResponse, new: http.ClientResponse, again: http.ClientResponse) -> str {
+    match judge(gaps(first, new, []), gaps(first, again, [])) {
+        .Same => "same",
+        .Differs(_) => "differs",
+        .Unstable(_) => "unstable",
+        .Silent(_) => "silent",
+    }
+}
+
+priv fn visit(cookie: str) -> http.ClientResponse {
+    let out = http.ClientResponse { status: 200 }
+    if !cookie.is_empty() { out.headers.set("set-cookie", cookie) catch { _ => { assert false } } }
+    out
+}
+
+test "what cannot be compared is never the same" {
+    assert ends(visit("sid=1; HttpOnly"), visit("sid=1; HttpOnly"), visit("sid=1; HttpOnly")) == "same"
+    assert ends(visit("sid=1; HttpOnly"), visit(""), visit("sid=1; HttpOnly")) == "differs"
+    for lost in ["", "sid=3", "sid=; HttpOnly", "sid=3; HttpOnly"] {
+        assert ends(visit("sid=1; HttpOnly"), visit(lost), visit("sid=2; HttpOnly")) == "unstable"
+    }
+}
+
+test "0 needs every address compared and equal" {
+    assert replay_exit(2, 0, 0) == 0
+    assert replay_exit(2, 0, 1) == 3
+    assert replay_exit(2, 1, 1) == 1
+    assert replay_exit(0, 0, 0) == 1
 }

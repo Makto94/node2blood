@@ -151,7 +151,10 @@ priv fn scan_dir(args: Scan, dir: str) -> u8 needs { std.sys.Fs, std.sys.Process
 /// Files and lines of the checks of the package. Without them the answer is the same, only less precise.
 priv fn scan_sites(args: Scan) -> ScanSites needs { std.sys.Process, std.sys.Stdio } {
     let package: str = args.function.split(".").get_cloned(0) ?? ""
-    let .Some(text) = scan_blood(args, ["--json", "profile", "--prove", package], false) else { return ScanSites { defs: [] } }
+    let .Some(text) = scan_blood(args, ["--json", "profile", "--prove", package], false) else {
+        scan_error("the compiler did not give files and lines")
+        return ScanSites { defs: [] }
+    }
     std.json.decode<ScanSites>(text) catch {
         std.json.Bad { .. } => {
             scan_error("the compiler did not give files and lines")
