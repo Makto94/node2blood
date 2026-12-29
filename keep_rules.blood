@@ -195,7 +195,8 @@ pub fn keep_fell(mut book: KeepBook, rules: KeepRules, i: u64, now_ms: u64) -> b
         book.fell_ms = now_ms
         // A life that began before the previous version answered may have ended for a reason they both had.
         if book.since_ms is .Some(since) {
-            if slot.born_ms >= since {
+            // The falls that decide are enough: one more must not move the moment the previous version has to outlive.
+            if slot.born_ms >= since && book.against < rules.falls {
                 book.against = std.u64.saturating_add(book.against, 1)
                 book.against_ms = now_ms
             }

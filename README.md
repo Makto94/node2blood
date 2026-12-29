@@ -118,7 +118,7 @@ not even when it is missing.
 ## keep
 
 ```sh
-node2blood keep --copies 2 --port 8080 --previous "node old.mjs" -- ./new-service
+./node2blood keep --copies 2 --port 8080 --previous "node old.mjs" -- ./new-service
 ```
 
 It runs two copies of the new service on ports 8080 and 8081, each told its port in `PORT`, and starts again the
@@ -181,15 +181,22 @@ start, and just under two with `--start-grace 5000`. Set it to what your service
 - **During the trial and the move both versions run together.** Do not use `--previous` if two versions at once can do harm:
   two schedulers, two queue consumers, a migration at the start.
 - **The trial copy gets checks, not visitors.** If the visitors are what brings a version down, the previous one
-  can pass the trial and fall later. After the way back, `keep` only restarts it.
-- **A health check sees what you make it see.** With an empty `--previous-health`, a previous version that accepts
-  connections but cannot work passes for a good one, also when the fault is a database that both need.
+  can pass the trial and fall later. After the way back, `keep` only restarts it, even if the new one would now do better.
+- **A health check sees what you make it see.** With an empty `--previous-health`, or a `/health` that always says
+  `200`, a previous version that cannot work passes for a good one, also when the fault is a database that both need.
+  Let `/health` fail when the service cannot do its work.
 - **Slow falls.** A version that falls less than once every `--window` never goes back.
 - **The way back is not remembered.** If you start `keep` again, the new version gets another chance and has to
   fall again. After a way back, put the previous command after `--`.
 - **`kill -9` on `keep` leaves the copies running on Linux.** The next `keep` finds their ports taken and waits:
   end them yourself. On Windows they end with it.
-- The commands stay in the foreground, listen on `PORT` and do not go through a shell: use `sh -c '...'` if you need one.
+- The commands stay in the foreground, listen on `PORT` and do not go through a shell. If you need one, write
+  `sh -c 'cd x && exec server'`: without `exec` the stop signal reaches the shell and not your service.
+- **Somebody has to read its messages.** If they go into a pipe that is full and nobody empties, `keep` waits: it does not
+  restart copies and does not answer `SIGTERM`. Send them to a file or to the journal.
+- **In a container** start it with an init (`docker run --init`), or children left by your service stay as zombies.
+- **A port is taken when `127.0.0.1` is.** Another process on the same port of another address is not seen, and a copy
+  that cannot start because of it counts as a fall.
 
 ## What it does not do
 

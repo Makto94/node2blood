@@ -1,5 +1,5 @@
 // A service that dies on demand, and the trial of `node2blood keep` with it.
-//   node demo/dying.mjs NAME [--die-after MS] [--only-copy N] [--sick-while FILE] [--no-health]   one copy, on $PORT
+//   node demo/dying.mjs NAME [--die-after MS] [--only-copy N] [--sick-while FILE] [--no-health] [--slow-health MS] [--robbed FILE]   one copy, on $PORT
 //   node demo/dying.mjs drive PATH-TO-NODE2BLOOD [TEXT]     every case, or those whose title has TEXT; exit 0 when all hold
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -16,6 +16,12 @@ else serve(mode, rest);
 function serve(name, flags) {
   const flag = (key) => (flags.includes(key) ? flags[flags.indexOf(key) + 1] : undefined);
   const copy = Number(process.env.NODE2BLOOD_COPY);
+  if (flag('--robbed') && copy === 1) {
+    // Started while the port was free; somebody else takes it before this copy listens, and it ends for want of it.
+    writeFileSync(flag('--robbed'), '');
+    setInterval(() => http.get({ host: '127.0.0.1', port: process.env.PORT }, () => process.exit(1)).on('error', () => {}), 50);
+    return;
+  }
   let hung = false;
   http.createServer((q, s) => {
     if (q.url === '/die') process.exit(1);
@@ -23,7 +29,7 @@ function serve(name, flags) {
     if (hung) return;
     if (q.url === '/health' && flags.includes('--no-health')) s.statusCode = 404;
     if (q.url === '/health' && flag('--sick-while') && existsSync(flag('--sick-while'))) s.statusCode = 503;
-    s.end(JSON.stringify({ name, copy, pid: process.pid, parent: process.ppid }));
+    setTimeout(() => s.end(JSON.stringify({ name, copy, pid: process.pid, parent: process.ppid })), q.url === '/health' ? Number(flag('--slow-health') ?? 0) : 0);
   }).listen(Number(process.env.PORT), '127.0.0.1');
   const doomed = flag('--only-copy') === undefined || Number(flag('--only-copy')) === copy;
   if (flag('--die-after') !== undefined && doomed) setTimeout(() => process.exit(1), Number(flag('--die-after')));
@@ -60,7 +66,8 @@ async function drive(node2blood, text) {
   const quick = ['--health-every', '300', '--health-timeout', '400', '--start-grace', '1500', '--grace', '1000',
     '--rest-min', '100', '--rest-max', '500', '--falls', '3', '--window', '5000'];
   const keep = (port, extra, command) => {
-    const p = spawn(node2blood, ['keep', '--port', String(port), ...quick, ...extra, '--', process.execPath, self, ...command],
+    const options = quick.filter((_, i) => !extra.includes(quick[i - (i % 2)]));
+    const p = spawn(node2blood, ['keep', '--port', String(port), ...options, ...extra, '--', process.execPath, self, ...command],
       { stdio: ['ignore', 'ignore', 'pipe'] });
     p.log = '';
     p.ports = [port, port + 1, port + 2];
@@ -113,6 +120,27 @@ async function drive(node2blood, text) {
       await sleep(6000);
       const after = [await ask(at), await ask(at + 1)];
       must(after.every((a, i) => a?.pid === before[i].pid), 'a previous copy was replaced after the way back');
+      await stop(p);
+    },
+
+    'a previous version slow to answer its check comes back even when the new one falls faster than that': async (at) => {
+      const p = keep(at, ['--rest-min', '50', '--rest-max', '50', '--health-timeout', '900', '--window', '9000', '--previous', `${word} old --slow-health 700`], ['new', '--die-after', '0']);
+      await until('both old', async () => (await Promise.all([ask(at), ask(at + 1)])).every((a) => a?.name === 'old'), 25000);
+      await stop(p);
+    },
+
+    'G1 a port taken while the copy starts is no fall either': async (at) => {
+      const started = join(dir, 'robbed');
+      const p = keep(at, ['--falls', '1', '--previous', `${word} old`], ['new', '--robbed', started]);
+      await until('copy 1 started', () => existsSync(started));
+      const stranger = http.createServer((q, s) => s.end('{"name":"stranger"}'));
+      await new Promise((r) => (windows ? stranger.listen(at, '127.0.0.1', r) : stranger.listen(at, r)));
+      await until('the taken port is told', () => p.log.includes(`port ${at} is taken by another process`));
+      await named(at + 1, 'new');
+      await sleep(2000);
+      must(p.tried() === 0 && p.wentBack() === 0, 'a port taken between the check and the start was counted as a fall');
+      stranger.closeAllConnections();
+      await new Promise((r) => stranger.close(r));
       await stop(p);
     },
 

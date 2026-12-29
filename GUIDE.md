@@ -140,7 +140,7 @@ over hundreds of real addresses is worth more.
 that it works:
 
 ```sh
-node2blood keep --copies 2 --port 8080 --previous "node old.mjs" -- ./new-service
+./node2blood keep --copies 2 --port 8080 --previous "node old.mjs" -- ./new-service
 ```
 
 Try it before the switch: put a command that always fails after `--` and watch the previous version take over.
