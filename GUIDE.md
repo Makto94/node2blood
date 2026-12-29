@@ -136,11 +136,25 @@ over hundreds of real addresses is worth more.
 **Do.** Keep Node in the image and keep the old code. Going back is one command or one setting, and you
 **try it** before switching. Decide what triggers it, and first list what changes **on purpose**.
 
-**node2blood.** Nothing for this step yet. Use the supervisor you already have (systemd, Docker, Kubernetes).
+**node2blood.** `node2blood keep` runs the copies and goes back by itself, but only to a version that has just shown
+that it works:
+
+```sh
+node2blood keep --copies 2 --port 8080 --previous "node old.mjs" -- ./new-service
+```
+
+Try it before the switch: put a command that always fails after `--` and watch the previous version take over.
+If the previous version has no `/health`, give it `--previous-health` with a path that answers `2xx` only when it
+really works. If two versions must never run together, leave `--previous` out and go back by hand.
 
 **Our mistake.** The automatic return fired twice with the site healthy. It was looking at things that
 had changed on purpose, such as a port that no longer existed.
 **Cost:** two returns to Node out of two were wrong.
+
+We then wrote a return that counted the falls of the new version, and a reviewer broke it in four ways: a port still
+held by an old process, a previous command that no longer started, a database down for three minutes, a previous
+version without `/health`. Each time it went back when it should not have, or to something that did not work.
+Counting falls says that something is wrong, not whose fault it is. Now the previous version has to prove itself first.
 
 A second one: a supervisor that looks at its children every 50 ms used a quarter of the processor by
 itself. Every 250-500 ms is enough.
@@ -150,7 +164,8 @@ itself. Every 250-500 ms is enough.
 **Do.** One class of routes, then the next. After each release read five minutes of logs: `5xx`, `404`,
 `429`, fallbacks. For a periodic job, compare how many items each run handles with the old one.
 
-**node2blood.** `replay` again, against the service now in place.
+**node2blood.** `keep` for going back; `replay` again, against the service now in place. In the log of `keep`, look for
+`trying the previous one`: it means that the new version is falling, even if visitors do not notice.
 
 **Our mistake.** We had tight deadlines, 0.9 and 2.8 seconds, which were harmless while Express answered
 behind. Without it, a missed deadline is an error for the visitor: a list of 100 matches with a cold
@@ -165,7 +180,8 @@ Same family: with two copies, a rate limit counted in memory doubles.
 Express can do. On our backend they were 542 in five hours, 23% of the calls, and 310 came from a single
 program. Then remove the fallback, and list what stays in Node and why.
 
-**node2blood.** `scan` and `replay` on the last routes.
+**node2blood.** `scan` and `replay` on the last routes. `keep` stays on; once the old version is gone, start it
+without `--previous`, or with the last good build of the new service there.
 
 **Our mistake.** On another of our projects we did not check after a release. The new service refuses
 to start when the sources it was ported from have changed, and the old server answers in its place.

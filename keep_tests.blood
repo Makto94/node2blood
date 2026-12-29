@@ -76,7 +76,7 @@ test "three falls open the trial and nothing else: the new version still runs ev
     assert keep_try_now(mut book, RULES, 500)
     assert !keep_try_now(mut book, RULES, 501)
     assert book.stage is .Trial
-    assert !keep_started(mut book, RULES, 0, 600)
+    for i in 0..2u64 { assert !keep_started(mut book, RULES, i, 600) }
     // However well they answer, copies of the new version are not a way back.
     for i in 0..2u64 { keep_checked(mut book, RULES, i, 3) }
     keep_settle(mut book, RULES, 700)
@@ -191,6 +191,7 @@ test "a new version that falls every so often keeps its falls until a whole wind
     keep_settle(mut book, RULES, 900_000)
     assert book.falls == 3
     let _ = keep_started(mut book, RULES, 0, 900_000)
+    for good in [1u64, 0] { keep_checked(mut book, RULES, 0, good) }
     keep_settle(mut book, RULES, 900_000)
     assert book.falls == 3
     keep_checked(mut book, RULES, 0, 1)
