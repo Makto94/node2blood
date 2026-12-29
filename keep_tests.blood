@@ -1,0 +1,334 @@
+namespace node2blood
+
+priv const RULES: KeepRules = KeepRules {
+    rest_min_ms: 500, rest_max_ms: 4000, stable_ms: 60_000, start_grace_ms: 30_000,
+    health_every_ms: 5000, misses: 3, falls: 3, window_ms: 100_000,
+}
+
+test "the rest doubles up to its limit, and a long life starts again from the shortest" {
+    assert keep_rest_ms(500, 4000, 1) == 500
+    assert keep_rest_ms(500, 4000, 2) == 1000
+    assert keep_rest_ms(500, 4000, 4) == 4000
+    assert keep_rest_ms(500, 4000, std.u64.MAX) == 4000
+    assert keep_streak(4, 59_999, RULES.stable_ms) == 5
+    assert keep_streak(4, 60_000, RULES.stable_ms) == 1
+}
+
+test "a slow start is forgiven, one missed check is not enough, three in a row are" {
+    let pulse = KeepPulse { answered: false, missed: 0 }
+    assert !keep_condemned(mut pulse, RULES, false, 1000)
+    assert !keep_condemned(mut pulse, RULES, false, 29_999)
+    assert pulse.missed == 0
+    assert !keep_condemned(mut pulse, RULES, true, 29_999)
+    // It has answered once: its youth no longer excuses it.
+    assert !keep_condemned(mut pulse, RULES, false, 29_999)
+    assert !keep_condemned(mut pulse, RULES, false, 29_999)
+    assert !keep_condemned(mut pulse, RULES, true, 29_999)
+    assert pulse.good == 1
+    assert !keep_condemned(mut pulse, RULES, false, 29_999)
+    assert pulse.good == 0
+    assert !keep_condemned(mut pulse, RULES, false, 29_999)
+    assert keep_condemned(mut pulse, RULES, false, 29_999)
+}
+
+test "a copy that never answers is stopped after the grace time and three checks" {
+    let pulse = KeepPulse { answered: false, missed: 0 }
+    assert keep_probe_gap(pulse, RULES, 1000) == 1000
+    assert keep_probe_gap(pulse, RULES, 30_000) == 5000
+    assert !keep_condemned(mut pulse, RULES, false, 30_000)
+    assert !keep_condemned(mut pulse, RULES, false, 35_000)
+    assert keep_condemned(mut pulse, RULES, false, 40_000)
+}
+
+/// Copy `i` starts, answers a check when `up`, and falls. True when it ran the previous version.
+priv fn keep_test_life(mut book: KeepBook, i: u64, from_ms: u64, to_ms: u64, up: bool) -> bool {
+    let previous: bool = keep_started(mut book, RULES, i, from_ms)
+    if up { keep_checked(mut book, RULES, i, 1) }
+    let _ = keep_fell(mut book, RULES, i, to_ms)
+    previous
+}
+
+/// Two copies of the new version, the first already fallen three times, the last time at 1000, and the trial open.
+priv fn keep_test_trial() -> KeepBook {
+    let book = keep_book(2)
+    let _ = keep_started(mut book, RULES, 1, 0)
+    keep_checked(mut book, RULES, 1, 1)
+    for at in [0u64, 500, 1000] { let _ = keep_test_life(mut book, 0, at, at, false) }
+    let _ = keep_try_now(mut book, RULES, 1000)
+    book
+}
+
+/// The same, with the previous version proved: copy 1 is down, copy 2 answers.
+priv fn keep_test_move() -> KeepBook {
+    let book = keep_test_trial()
+    for at in [2000u64, 7000] { let _ = keep_trial_checked(mut book, RULES, true, at, at) }
+    for at in [8000u64, 8100, 8200] { let _ = keep_test_life(mut book, 0, at, at, false) }
+    let _ = keep_trial_checked(mut book, RULES, true, 12_000, 12_000)
+    book
+}
+
+test "three falls open the trial and nothing else: the new version still runs everywhere" {
+    let book = keep_book(2)
+    let _ = keep_test_life(mut book, 0, 0, 0, false)
+    let _ = keep_test_life(mut book, 1, 0, 10, false)
+    assert !keep_try_now(mut book, RULES, 10)
+    let _ = keep_test_life(mut book, 0, 500, 500, false)
+    assert keep_try_now(mut book, RULES, 500)
+    assert !keep_try_now(mut book, RULES, 501)
+    assert book.stage is .Trial
+    assert !keep_started(mut book, RULES, 0, 600)
+    // However well they answer, copies of the new version are not a way back.
+    for i in 0..2u64 { keep_checked(mut book, RULES, i, 3) }
+    keep_settle(mut book, RULES, 700)
+    assert book.stage is .Trial
+}
+
+test "the previous version is trusted only after it answered three checks around three falls of the new one" {
+    let book = keep_test_trial()
+    // It answers, but the new one no longer falls.
+    for at in [2000u64, 7000, 12_000, 17_000] { assert !keep_trial_checked(mut book, RULES, true, at, at) }
+    let _ = keep_test_life(mut book, 0, 18_000, 18_100, false)
+    let _ = keep_test_life(mut book, 0, 18_200, 18_300, false)
+    assert !keep_trial_checked(mut book, RULES, true, 22_000, 22_000)
+    let _ = keep_test_life(mut book, 0, 23_000, 23_100, false)
+    // Asked before the last fall: it does not say that the previous one outlived it.
+    assert !keep_trial_checked(mut book, RULES, true, 23_099, 23_200)
+    assert !(book.stage is .Move)
+    assert keep_trial_checked(mut book, RULES, true, 23_100, 23_300)
+    assert book.stage is .Move
+    assert !keep_trial_checked(mut book, RULES, true, 28_000, 28_000)
+}
+
+test "three falls are not enough while the previous version has answered only twice" {
+    let book = keep_test_trial()
+    assert !keep_trial_checked(mut book, RULES, true, 2000, 2000)
+    for at in [2100u64, 2200, 2300] { let _ = keep_test_life(mut book, 0, at, at, false) }
+    assert !keep_trial_checked(mut book, RULES, true, 7000, 7000)
+    assert keep_trial_checked(mut book, RULES, true, 12_000, 12_000)
+}
+
+test "falls of lives that began before the previous version answered prove nothing" {
+    let book = keep_test_trial()
+    let _ = keep_started(mut book, RULES, 0, 1999)
+    assert !keep_trial_checked(mut book, RULES, true, 1990, 2000)
+    let _ = keep_fell(mut book, RULES, 0, 9000)
+    assert book.against == 0
+    // From the very moment it answered, they do.
+    let _ = keep_test_life(mut book, 0, 2000, 9100, false)
+    assert book.against == 1
+}
+
+test "a shared dependency that goes down and comes back never brings the previous version back" {
+    let book = keep_test_trial()
+    // Down for both: the trial copy never answers and falls, again and again, each time later.
+    let _ = keep_test_life(mut book, 0, 1500, 40_000, false)
+    assert !keep_trial_checked(mut book, RULES, false, 40_000, 40_000)
+    keep_refuse(mut book, RULES, 41_000)
+    assert book.stage is .Watch && book.next_ms == 45_000
+    assert !keep_try_now(mut book, RULES, 44_999)
+    assert keep_try_now(mut book, RULES, 45_000)
+    // Back in the middle of a trial. The copies hit by it fall late, in lives begun before.
+    let _ = keep_started(mut book, RULES, 0, 45_500)
+    assert !keep_trial_checked(mut book, RULES, true, 50_000, 50_000)
+    let _ = keep_fell(mut book, RULES, 0, 50_100)
+    let _ = keep_fell(mut book, RULES, 1, 50_200)
+    for i in 0..2u64 {
+        assert !keep_started(mut book, RULES, i, 51_000)
+        keep_checked(mut book, RULES, i, 1)
+    }
+    for at in [55_000u64, 60_000, 65_000, 70_000] { assert !keep_trial_checked(mut book, RULES, true, at, at) }
+    // The new version is well for the whole window: the trial closes and everything is forgotten.
+    keep_settle(mut book, RULES, 150_199)
+    assert book.stage is .Trial
+    keep_settle(mut book, RULES, 150_200)
+    assert book.stage is .Watch
+    assert book.falls == 0 && book.refusals == 0 && book.next_ms == 0
+}
+
+test "one missed check of the previous version starts its proof again" {
+    let book = keep_test_trial()
+    for at in [2000u64, 7000] { let _ = keep_trial_checked(mut book, RULES, true, at, at) }
+    for at in [8000u64, 8100, 8200] { let _ = keep_test_life(mut book, 0, at, at, false) }
+    assert !keep_trial_checked(mut book, RULES, false, 12_000, 12_000)
+    for at in [17_000u64, 22_000, 27_000, 32_000] { assert !keep_trial_checked(mut book, RULES, true, at, at) }
+}
+
+test "a broken previous version leaves the new one in place, and is tried later and later" {
+    let book = keep_test_trial()
+    let waits: Vec<u64> = []
+    let now: u64 = 1000
+    for _ in 0..7u64 {
+        keep_refuse(mut book, RULES, now)
+        assert !keep_started(mut book, RULES, 0, now)
+        waits.push(std.u64.saturating_sub(book.next_ms, now))
+        now = book.next_ms
+        assert keep_try_now(mut book, RULES, now)
+    }
+    assert waits == [4000, 8000, 16_000, 32_000, 64_000, 100_000, 100_000]
+}
+
+test "a taken spare port says nothing about the previous version: the wait does not grow" {
+    let book = keep_test_trial()
+    for now in [10_000u64, 20_000, 30_000] {
+        keep_postpone(mut book, RULES, now)
+        assert book.next_ms == std.u64.saturating_add(now, 4000)
+        assert book.refusals == 0
+        assert keep_try_now(mut book, RULES, book.next_ms)
+    }
+}
+
+test "a new version that falls every so often keeps its falls until a whole window without one" {
+    let book = keep_book(1)
+    for at in [0u64, 99_999, 199_998] {
+        assert !keep_try_now(mut book, RULES, at)
+        let _ = keep_started(mut book, RULES, 0, at)
+        keep_checked(mut book, RULES, 0, 1)
+        keep_settle(mut book, RULES, at)
+        let _ = keep_fell(mut book, RULES, 0, at)
+    }
+    assert keep_try_now(mut book, RULES, 199_998)
+    // Not while a copy is down, or running without answering.
+    keep_settle(mut book, RULES, 900_000)
+    assert book.falls == 3
+    let _ = keep_started(mut book, RULES, 0, 900_000)
+    keep_settle(mut book, RULES, 900_000)
+    assert book.falls == 3
+    keep_checked(mut book, RULES, 0, 1)
+    keep_settle(mut book, RULES, 900_000)
+    assert book.falls == 0
+}
+
+test "the copies move one at a time, and one that answers leaves only while the others answer" {
+    let book = keep_test_move()
+    assert book.stage is .Move
+    // Copy 1 is down: it goes first, and copy 2 stays until copy 1 has proved itself in its place.
+    assert !keep_leave(mut book, RULES, 1)
+    assert keep_may_pass(book, RULES, 0)
+    assert keep_started(mut book, RULES, 0, 13_000)
+    keep_settle(mut book, RULES, 13_000)
+    for good in 0..3u64 {
+        keep_checked(mut book, RULES, 0, good)
+        assert !keep_leave(mut book, RULES, 1)
+        assert !keep_may_pass(book, RULES, 1)
+    }
+    keep_checked(mut book, RULES, 0, 3)
+    assert keep_leave(mut book, RULES, 1)
+    assert !keep_leave(mut book, RULES, 1)
+    assert !keep_may_pass(book, RULES, 0)
+    keep_settle(mut book, RULES, 14_000)
+    assert book.stage is .Move
+    assert keep_started(mut book, RULES, 1, 14_000)
+    keep_checked(mut book, RULES, 1, 3)
+    keep_settle(mut book, RULES, 20_000)
+    assert book.stage is .Back
+    // For good: its own falls change nothing.
+    assert keep_test_life(mut book, 0, 30_000, 30_000, true)
+    assert keep_started(mut book, RULES, 0, 30_000)
+    keep_settle(mut book, RULES, 900_000)
+    assert !keep_try_now(mut book, RULES, 900_000)
+}
+
+test "the move waits while the trial copy does not answer" {
+    let book = keep_test_move()
+    assert !keep_trial_checked(mut book, RULES, false, 13_000, 13_000)
+    assert !keep_may_pass(book, RULES, 0)
+    assert !keep_started(mut book, RULES, 0, 13_000)
+    for at in [14_000u64, 19_000] { let _ = keep_trial_checked(mut book, RULES, true, at, at) }
+    assert !keep_may_pass(book, RULES, 0)
+    let _ = keep_trial_checked(mut book, RULES, true, 24_000, 24_000)
+    // Copy 1 runs the new version without answering: it leaves at once.
+    assert keep_leave(mut book, RULES, 0)
+}
+
+test "a previous copy that falls in its place calls the move off, and what is left behind returns to the new version" {
+    let book = keep_test_move()
+    assert keep_started(mut book, RULES, 0, 13_000)
+    keep_checked(mut book, RULES, 0, 3)
+    assert keep_leave(mut book, RULES, 1)
+    assert keep_started(mut book, RULES, 1, 14_000)
+    assert keep_fell(mut book, RULES, 1, 15_000)
+    assert book.stage is .Watch && book.next_ms == 19_000
+    assert !keep_started(mut book, RULES, 1, 15_500)
+    keep_checked(mut book, RULES, 1, 1)
+    assert !keep_leave(mut book, RULES, 0)
+    keep_settle(mut book, RULES, 108_200)
+    assert book.falls == 0
+    assert keep_leave(mut book, RULES, 0)
+    assert !keep_started(mut book, RULES, 0, 108_300)
+}
+
+test "a port held by somebody else is neither a fall nor a copy that answers" {
+    let book = keep_book(2)
+    for i in 0..2u64 { keep_taken(mut book, i) }
+    // Whoever answers there is not ours.
+    keep_checked(mut book, RULES, 0, 3)
+    let .Some(slot) = book.slots.get_cloned(0) else { assert false }
+    assert slot.run is .Taken && !slot.ok
+    keep_settle(mut book, RULES, 1000)
+    assert book.stage is .Watch && book.falls == 0
+    assert !keep_try_now(mut book, RULES, 1000)
+    // The other copies can still move, and the way back is complete without it.
+    let moving = keep_test_move()
+    keep_taken(mut moving, 0)
+    assert keep_leave(mut moving, RULES, 1)
+    assert keep_started(mut moving, RULES, 1, 14_000)
+    keep_checked(mut moving, RULES, 1, 3)
+    keep_settle(mut moving, RULES, 15_000)
+    assert moving.stage is .Back
+}
+
+test "a command line splits on spaces and tabs and keeps quoted words whole" {
+    assert keep_words(r#"  node  server.js  "a b" 'c "d"' e"f g"h '' "#) == .Some(["node", "server.js", "a b", r#"c "d""#, "ef gh", ""])
+    assert keep_words("node\tserver.js\t'a\tb'") == .Some(["node", "server.js", "a\tb"])
+    assert keep_words(r#"C:\srv\old.exe --x"#) == .Some([r#"C:\srv\old.exe"#, "--x"])
+    assert keep_words("sh -c 'exit 1") is .None
+    assert keep_words("   ") is .None
+}
+
+test "every copy gets our environment with its own port and number" {
+    let ours: Vec<(str, str)> = [("HOME", "/h"), ("Port", "1"), ("NODE2BLOOD_COPY", "9")]
+    assert keep_env(ours, 8081, 2) == ["HOME=/h", "PORT=8081", "NODE2BLOOD_COPY=2"]
+}
+
+test "under nohup the end of the terminal is ignored" {
+    assert keep_hup_ignored("Name:\tkeep\nSigBlk:\t0000000000000001\nSigIgn:\t0000000000000001\n")
+    assert keep_hup_ignored("SigIgn:\t0000000000001007\n")
+    assert !keep_hup_ignored("SigBlk:\t0000000000000001\nSigIgn:\t0000000000001000\n")
+    assert !keep_hup_ignored("")
+}
+
+priv fn keep_refusal(flags: Vec<str>) -> str fails { cli.Usage } {
+    match keep_plan(cli.parse<Keep>(flags)?) {
+        .Ok(_) => "",
+        .Err(why) => why,
+    }
+}
+
+test "what follows -- is the new command, and a wrong command line is refused before anything starts" {
+    let args: Keep = cli.parse<Keep>(["--copies", "3", "--previous", "node old.js", "--", "node", "new.js", "--port", "1"])?
+    assert args.command == ["node", "new.js", "--port", "1"]
+    let .Ok(plan) = keep_plan(args) else { assert false }
+    assert plan.previous == ["node", "old.js"]
+    assert plan.port == 8080 && plan.copies == 3 && plan.health == "/health" && plan.previous_health == "/health"
+    assert keep_refusal(["--copies", "0", "--", "x"])?.contains("--copies")
+    assert keep_refusal(["--copies", "1", "--port", "65534", "--", "x"])? == ""
+    assert keep_refusal(["--copies", "1", "--port", "65535", "--", "x"])?.contains("port")
+    assert keep_refusal(["--health", "health", "--", "x"])?.contains("--health")
+    assert keep_refusal(["--previous-health", "up", "--", "x"])?.contains("--previous-health")
+    assert keep_refusal(["--previous", "'open", "--", "x"])?.contains("--previous")
+    assert keep_refusal(["--window", "18446744073709551615", "--", "x"])?.contains("milliseconds")
+    assert keep_refusal(["--window", "0", "--", "x"])?.contains("--window")
+    // 30 s to start, four checks of 5 s, 7 s to end, 30 s of rest.
+    assert keep_refusal(["--window", "87000", "--", "x"])?.contains("over 87000 ms")
+    assert keep_refusal(["--window", "87001", "--", "x"])? == ""
+    assert keep_refusal([])?.contains("after --")
+}
+
+test "the previous version has a health check of its own, also an empty one" {
+    let own: Keep = cli.parse<Keep>(["--previous-health", "/", "--", "x"])?
+    let .Ok(plan) = keep_plan(own) else { assert false }
+    assert plan.health == "/health" && plan.previous_health == "/"
+    let none: Keep = cli.parse<Keep>(["--previous-health", "", "--", "x"])?
+    let .Ok(bare) = keep_plan(none) else { assert false }
+    assert bare.previous_health == ""
+}

@@ -1,0 +1,352 @@
+/// What `node2blood keep` decides, as pure functions over times in milliseconds.
+/// It never guesses whose fault a fall is. It goes back only after the previous version, running next to the new
+/// one, kept answering while the new one kept falling.
+namespace node2blood
+
+@derive(Copy)
+pub struct KeepRules {
+    /// Rest before the first restart; it doubles up to `rest_max_ms` while the copy keeps falling.
+    pub rest_min_ms: u64,
+    pub rest_max_ms: u64,
+    /// A copy that lived this long starts again from the shortest rest.
+    pub stable_ms: u64,
+    /// Until its first good answer, a copy this young cannot miss a health check.
+    pub start_grace_ms: u64,
+    pub health_every_ms: u64,
+    /// Checks missed in a row before a copy is stopped, and answered in a row before a previous one is trusted.
+    pub misses: u64,
+    /// Falls that open the trial of the previous version, and again falls during the trial that decide.
+    pub falls: u64,
+    /// With every copy answering and no fall for this long, the new version is well and its falls are forgotten.
+    pub window_ms: u64,
+}
+
+/// What the health checks of one running copy have said so far.
+@derive(Copy)
+pub struct KeepPulse {
+    pub answered: bool,
+    pub missed: u64,
+    /// Good answers in a row.
+    pub good: u64 = 0,
+}
+
+/// What runs on one port.
+@derive(Copy)
+pub enum KeepRun {
+    Nothing,
+    /// Somebody else holds the port: not a copy, and not a fall.
+    Taken,
+    New,
+    /// The previous version, not yet proven on this port.
+    Passing,
+    Old,
+}
+
+@derive(Copy)
+pub struct KeepSlot {
+    pub run: KeepRun,
+    pub born_ms: u64,
+    /// Its last health check was good.
+    pub ok: bool,
+}
+
+@derive(Copy)
+pub enum KeepStage {
+    /// The new version runs.
+    Watch,
+    /// The new version runs, and one copy of the previous one runs next to it on the spare port.
+    Trial,
+    /// The previous version proved itself: the copies pass to it one at a time, the trial copy still running.
+    Move,
+    /// Every copy runs the previous version, for good.
+    Back,
+}
+
+/// What all copies share.
+pub struct KeepBook {
+    pub stage: KeepStage,
+    pub slots: Vec<KeepSlot>,
+    /// Falls of the new version since it was last well, and when the last one was.
+    pub falls: u64,
+    pub fell_ms: u64,
+    /// Trials in a row that did not bring the previous version back; none starts before `next_ms`.
+    pub refusals: u64,
+    pub next_ms: u64,
+    /// Since when the trial copy has answered every check, and how many.
+    pub since_ms: Option<u64>,
+    pub good: u64,
+    /// Falls of copies of the new version born after `since_ms`, and when the last one was.
+    pub against: u64,
+    pub against_ms: u64,
+}
+
+/// How many falls in a row a copy has, counting the one that just ended a life of `lived_ms`.
+pub fn keep_streak(streak: u64, lived_ms: u64, stable_ms: u64) -> u64 {
+    if lived_ms >= stable_ms { 1 } else { std.u64.saturating_add(streak, 1) }
+}
+
+/// A rest that starts from `shortest` and doubles at every step, up to `longest`.
+pub fn keep_rest_ms(shortest: u64, longest: u64, streak: u64) -> u64 {
+    let rest: u64 = shortest
+    let step: u64 = 1
+    while step < streak && rest != 0 && rest < longest {
+        rest = std.u64.saturating_mul(rest, 2)
+        step = std.u64.saturating_add(step, 1)
+    }
+    std.num.min(rest, longest)
+}
+
+/// The longest time from one fall to the next of a copy that never answers. `window_ms` has to be longer, or the
+/// falls of a version that never starts would be forgotten one by one.
+pub fn keep_life_ms(rules: KeepRules, health_timeout_ms: u64, grace_ms: u64) -> u64 {
+    let gap: u64 = std.num.max(rules.health_every_ms, health_timeout_ms)
+    let checks: u64 = std.u64.saturating_mul(std.u64.saturating_add(rules.misses, 1), gap)
+    let life: u64 = std.u64.saturating_add(rules.start_grace_ms, checks)
+    std.u64.saturating_add(life, std.u64.saturating_add(grace_ms, rules.rest_max_ms))
+}
+
+/// How long to wait before the next health check: short while a young copy has not answered yet.
+pub fn keep_probe_gap(pulse: KeepPulse, rules: KeepRules, age_ms: u64) -> u64 {
+    if !pulse.answered && age_ms < rules.start_grace_ms { return std.num.min(rules.health_every_ms, 1000) }
+    rules.health_every_ms
+}
+
+/// Records one health check of a copy running for `age_ms`; true when the copy has to be stopped.
+pub fn keep_condemned(mut pulse: KeepPulse, rules: KeepRules, ok: bool, age_ms: u64) -> bool {
+    if ok {
+        pulse.answered = true
+        pulse.missed = 0
+        pulse.good = std.u64.saturating_add(pulse.good, 1)
+        return false
+    }
+    pulse.good = 0
+    if !pulse.answered && age_ms < rules.start_grace_ms { return false }
+    pulse.missed = std.u64.saturating_add(pulse.missed, 1)
+    pulse.missed >= rules.misses
+}
+
+pub fn keep_book(copies: u64) -> KeepBook {
+    let slots: Vec<KeepSlot> = []
+    for _ in 0..copies { slots.push(KeepSlot { run: .Nothing, born_ms: 0, ok: false }) }
+    KeepBook {
+        stage: .Watch, slots, falls: 0, fell_ms: 0, refusals: 0, next_ms: 0,
+        since_ms: .None, good: 0, against: 0, against_ms: 0,
+    }
+}
+
+priv fn keep_slot(book: KeepBook, i: u64) -> KeepSlot {
+    book.slots.get_cloned(i) ?? KeepSlot { run: .Nothing, born_ms: 0, ok: false }
+}
+
+priv fn keep_put(mut book: KeepBook, i: u64, slot: KeepSlot) {
+    let next: Vec<KeepSlot> = []
+    for at in 0..book.slots.len() {
+        let kept: KeepSlot = keep_slot(book, at)
+        next.push(if at == i { slot } else { kept })
+    }
+    book.slots = move next
+}
+
+/// Forgets what the trial copy has shown.
+priv fn keep_forget(mut book: KeepBook) {
+    book.since_ms = .None
+    book.good = 0
+    book.against = 0
+    book.against_ms = 0
+}
+
+/// Whether copy `i` may pass to the previous version now: that version is answering on the spare port, and no
+/// other copy is on its way.
+pub fn keep_may_pass(book: KeepBook, rules: KeepRules, i: u64) -> bool {
+    if !(book.stage is .Move) || book.good < rules.misses { return false }
+    for at in 0..book.slots.len() {
+        if at != i && keep_slot(book, at).run is .Passing { return false }
+    }
+    true
+}
+
+/// Somebody else holds the port of copy `i`.
+pub fn keep_taken(mut book: KeepBook, i: u64) {
+    keep_put(mut book, i, KeepSlot { run: .Taken, born_ms: 0, ok: false })
+}
+
+/// Copy `i` is about to start; true when it has to run the previous version.
+pub fn keep_started(mut book: KeepBook, rules: KeepRules, i: u64, now_ms: u64) -> bool {
+    let previous: bool = book.stage is .Back || keep_may_pass(book, rules, i)
+    keep_put(mut book, i, KeepSlot { run: if previous { .Passing } else { .New }, born_ms: now_ms, ok: false })
+    previous
+}
+
+/// Records a health check of copy `i`, with `good` good answers in a row.
+pub fn keep_checked(mut book: KeepBook, rules: KeepRules, i: u64, good: u64) {
+    let slot: KeepSlot = keep_slot(book, i)
+    let run: KeepRun = slot.run
+    if run is .Nothing || run is .Taken { return }
+    let proven: bool = run is .Passing && good >= rules.misses
+    keep_put(mut book, i, KeepSlot { run: if proven { .Old } else { run }, born_ms: slot.born_ms, ok: good != 0 })
+}
+
+/// Copy `i` fell. True when that calls off the move: a copy of the previous version could not hold its place.
+pub fn keep_fell(mut book: KeepBook, rules: KeepRules, i: u64, now_ms: u64) -> bool {
+    let slot: KeepSlot = keep_slot(book, i)
+    keep_put(mut book, i, KeepSlot { run: .Nothing, born_ms: 0, ok: false })
+    if slot.run is .New {
+        book.falls = std.u64.saturating_add(book.falls, 1)
+        book.fell_ms = now_ms
+        // A life that began before the previous version answered may have ended for a reason they both had.
+        if book.since_ms is .Some(since) {
+            if slot.born_ms >= since {
+                book.against = std.u64.saturating_add(book.against, 1)
+                book.against_ms = now_ms
+            }
+        }
+        return false
+    }
+    if !(book.stage is .Move) { return false }
+    keep_refuse(mut book, rules, now_ms)
+    true
+}
+
+/// Whether running copy `i` has to make room for the other version now. A copy that answers leaves only while
+/// every other one answers too; one that does not answer leaves at once.
+pub fn keep_leave(mut book: KeepBook, rules: KeepRules, i: u64) -> bool {
+    let slot: KeepSlot = keep_slot(book, i)
+    let passes: bool = slot.run is .New && keep_may_pass(book, rules, i)
+    // Left behind by a move called off, when the new version got well.
+    let returns: bool = slot.run is .Old && book.stage is .Watch && book.falls == 0
+    if !passes && !returns { return false }
+    if slot.ok && !keep_all_ok(book) { return false }
+    // Marked at once, so that no other copy leaves before this one is back.
+    keep_put(mut book, i, KeepSlot { run: if passes { .Passing } else { .Nothing }, born_ms: 0, ok: false })
+    true
+}
+
+/// Every copy that has its port is answering.
+priv fn keep_all_ok(book: KeepBook) -> bool {
+    for slot in book.slots {
+        if !slot.ok && !(slot.run is .Taken) { return false }
+    }
+    true
+}
+
+/// Every copy that has its port runs the previous version, proven there.
+priv fn keep_all_old(book: KeepBook) -> bool {
+    let some: bool = false
+    for slot in book.slots {
+        if slot.run is .Old { some = true } else if !(slot.run is .Taken) { return false }
+    }
+    some
+}
+
+/// What happens by the mere passing of time: the way back is complete, or the new version is well again.
+pub fn keep_settle(mut book: KeepBook, rules: KeepRules, now_ms: u64) {
+    if book.stage is .Back { return }
+    if keep_all_old(book) {
+        book.stage = .Back
+        return
+    }
+    if book.stage is .Move || book.falls == 0 { return }
+    if std.u64.saturating_sub(now_ms, book.fell_ms) < rules.window_ms || !keep_all_ok(book) { return }
+    book.stage = .Watch
+    book.falls = 0
+    book.refusals = 0
+    book.next_ms = 0
+    keep_forget(mut book)
+}
+
+/// True when the previous version has to be tried now; the trial is open from this moment.
+pub fn keep_try_now(mut book: KeepBook, rules: KeepRules, now_ms: u64) -> bool {
+    if !(book.stage is .Watch) || book.falls < rules.falls || now_ms < book.next_ms { return false }
+    keep_forget(mut book)
+    book.stage = .Trial
+    true
+}
+
+/// Records a check of the trial copy, asked at `asked_ms` and answered at `now_ms`. True when it is the one that
+/// decides: the previous version answered them all, from before the lives of the new one that fell to after.
+pub fn keep_trial_checked(mut book: KeepBook, rules: KeepRules, ok: bool, asked_ms: u64, now_ms: u64) -> bool {
+    if !ok {
+        keep_forget(mut book)
+        return false
+    }
+    if book.since_ms is .None { book.since_ms = .Some(now_ms) }
+    book.good = std.u64.saturating_add(book.good, 1)
+    let proven: bool = book.good >= rules.misses && book.against >= rules.falls && asked_ms >= book.against_ms
+    if !proven || !(book.stage is .Trial) { return false }
+    book.stage = .Move
+    true
+}
+
+/// The trial copy fell, or a copy fell during the move: the new version stays, and the next trial waits longer.
+pub fn keep_refuse(mut book: KeepBook, rules: KeepRules, now_ms: u64) {
+    if !(book.stage is .Trial) && !(book.stage is .Move) { return }
+    book.refusals = std.u64.saturating_add(book.refusals, 1)
+    book.next_ms = std.u64.saturating_add(now_ms, keep_rest_ms(rules.rest_max_ms, rules.window_ms, book.refusals))
+    book.stage = .Watch
+    keep_forget(mut book)
+}
+
+/// The trial could not even start, because the spare port is taken: it says nothing about the previous version.
+pub fn keep_postpone(mut book: KeepBook, rules: KeepRules, now_ms: u64) {
+    if !(book.stage is .Trial) { return }
+    book.next_ms = std.u64.saturating_add(now_ms, rules.rest_max_ms)
+    book.stage = .Watch
+}
+
+/// The words of a command line: spaces part them, single or double quotes keep them together. No shell is
+/// involved, so there are no escapes and no variables. `None` for a quote left open or an empty line.
+pub fn keep_words(line: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open: bool = false
+    let quote: u8 = 0
+    for b in std.bytes.of_str(line) {
+        if quote != 0 {
+            if b == quote { quote = 0 } else { word.push_byte(b) }
+        } else if b == 0x22u8 || b == 0x27u8 {
+            quote = b
+            open = true
+        } else if b == 0x20u8 || b == 0x09u8 {
+            if open { keep_end_word(mut words, mut word) }
+            open = false
+        } else {
+            word.push_byte(b)
+            open = true
+        }
+    }
+    if quote != 0 { return .None }
+    if open { keep_end_word(mut words, mut word) }
+    if words.is_empty() { .None } else { .Some(words) }
+}
+
+priv fn keep_end_word(mut words: Vec<str>, mut word: std.bytes.Bytes) {
+    // The bytes come from a `str` cut at ASCII spaces and quotes, so they are always valid.
+    if (try word.to_str()).ok() is .Some(text) { words.push(text) }
+    word.clear()
+}
+
+/// The environment of one copy: ours, with its own `PORT` and `NODE2BLOOD_COPY`.
+pub fn keep_env(ours: Vec<(str, str)>, port: u64, copy: u64) -> Vec<str> {
+    let env: Vec<str> = []
+    for pair in ours {
+        let (name, value) = pair.clone()
+        let upper: str = name.upper()
+        if upper == "PORT" || upper == "NODE2BLOOD_COPY" { continue }
+        env.push("$name=$value")
+    }
+    env.push("PORT=$port")
+    env.push("NODE2BLOOD_COPY=$copy")
+    env
+}
+
+/// Whether SIGHUP was already ignored when we started, as `nohup` does, from the text of `/proc/self/status`.
+pub fn keep_hup_ignored(status: str) -> bool {
+    for line in status.lines() {
+        if !line.starts_with("SigIgn:") { continue }
+        // A hexadecimal mask; SIGHUP is signal 1, the lowest bit.
+        for odd in ["1", "3", "5", "7", "9", "b", "d", "f"] {
+            if line.trim().ends_with(odd) { return true }
+        }
+    }
+    false
+}

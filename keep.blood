@@ -1,0 +1,446 @@
+/// `node2blood keep`: keeps N copies of a service running, one port each, and goes back to the previous version
+/// once that one has proved, next to the new one, that it works while the new one does not.
+/// It is not a proxy: nginx or Caddy in front spreads the requests.
+namespace node2blood
+
+/// `node2blood keep [flags] -- COMMAND ARGS...`
+@derive(cli.Command)
+pub struct Keep {
+    @cli.Command(help: "How many copies to run", default: "2")
+    copies: u64,
+    @cli.Command(help: "Port of the first copy; each next one gets the next port, and the one after the last is for the trial", default: "8080")
+    port: u64,
+    @cli.Command(help: "Path asked to every copy, healthy on a 2xx; empty: healthy when it accepts a connection", default: "/health")
+    health: str,
+    @cli.Command(help: "Command of the previous version, to try and go back to when the new one keeps falling", default: "")
+    previous: str,
+    @cli.Command(help: "The same as --health for the previous version, which may not have that path; left out: the same path")
+    previous_health: Option<str>,
+    @cli.Command(help: "Milliseconds between two health checks", default: "5000")
+    health_every: u64,
+    @cli.Command(help: "Milliseconds to wait for one health answer", default: "2000")
+    health_timeout: u64,
+    @cli.Command(help: "Checks missed in a row before a copy is restarted, and answered in a row before the previous version is trusted", default: "3")
+    misses: u64,
+    @cli.Command(help: "Milliseconds a starting copy has before missed checks count", default: "30000")
+    start_grace: u64,
+    @cli.Command(help: "Falls of the new version that open the trial of the previous one, and again during the trial to go back", default: "3")
+    falls: u64,
+    @cli.Command(help: "Milliseconds without a fall after which the new version is well again", default: "600000")
+    window: u64,
+    @cli.Command(help: "Milliseconds of rest before the first restart, doubling while it keeps falling", default: "500")
+    rest_min: u64,
+    @cli.Command(help: "Longest rest before a restart, in milliseconds", default: "30000")
+    rest_max: u64,
+    @cli.Command(help: "Milliseconds a copy has to end after SIGTERM before it is killed", default: "7000")
+    grace: u64,
+    @cli.Command(positional: true, help: "Command of the new version, after --")
+    command: Vec<str>,
+}
+
+priv const KEEP_TICK_NS: u64 = 250_000_000
+priv const KEEP_STABLE_MS: u64 = 60_000
+/// Between two looks at a port that somebody else holds.
+priv const KEEP_TAKEN_MS: u64 = 1000
+priv const KEEP_MOST_COPIES: u64 = 32
+priv const KEEP_MOST_MS: u64 = 86_400_000
+priv const KEEP_SIGTERM: i32 = 15
+priv const KEEP_USAGE: str = "node2blood keep [--copies N] [--port P] [--previous \"CMD\"] -- CMD ARGS...\n"
+
+/// A checked command line.
+pub struct KeepPlan {
+    pub rules: KeepRules,
+    pub copies: u64,
+    pub port: u64,
+    /// Paths of the health checks; empty when accepting a connection is enough.
+    pub health: str,
+    pub previous_health: str,
+    pub health_timeout_ms: u64,
+    /// How long a copy has to end after SIGTERM before it is killed.
+    pub grace_ms: u64,
+    pub command: Vec<str>,
+    /// Empty when there is no way back.
+    pub previous: Vec<str>,
+}
+
+/// What one start is about.
+priv struct KeepJob {
+    /// The copy; the one after the last is the trial.
+    i: u64,
+    port: u64,
+    trial: bool,
+    previous: bool,
+    who: str,
+}
+
+/// How one life ended.
+@derive(Copy)
+priv enum KeepEnd {
+    /// We wanted it gone.
+    Asked,
+    Fell,
+    /// It ended by itself without ever answering.
+    Mute,
+    /// It could not have its port.
+    Taken,
+}
+
+/// What is wrong with the numbers, if anything.
+priv fn keep_wrong(args: Keep) -> Option<str> {
+    if args.copies == 0 || args.copies > KEEP_MOST_COPIES { return .Some("--copies goes from 1 to $KEEP_MOST_COPIES") }
+    if args.port == 0 || args.port > 65_535 || std.u64.saturating_add(args.port, args.copies) > 65_535 {
+        return .Some("every copy and the trial need a port between 1 and 65535")
+    }
+    for path in [args.health.clone(), args.previous_health.clone() ?? ""] {
+        if !path.is_empty() && !path.starts_with("/") { return .Some("--health and --previous-health are paths, or empty") }
+    }
+    if args.misses == 0 || args.misses > 1000 || args.falls == 0 || args.falls > 1000 { return .Some("--misses and --falls go from 1 to 1000") }
+    let times: Vec<u64> = [args.health_every, args.health_timeout, args.start_grace, args.window, args.rest_min, args.rest_max, args.grace]
+    for ms in times {
+        if ms > KEEP_MOST_MS { return .Some("times are in milliseconds, at most one day") }
+    }
+    if args.health_every < 100 || args.health_timeout == 0 || args.rest_min < 10 || args.rest_max < args.rest_min {
+        return .Some("--health-every is at least 100, --health-timeout 1, --rest-min 10, --rest-max not below it")
+    }
+    .None
+}
+
+pub fn keep_plan(args: Keep) -> std.Result<KeepPlan, str> {
+    if keep_wrong(args) is .Some(why) { return .Err(why) }
+    if args.command.is_empty() { return .Err("the command of the new version goes after --") }
+    let previous: Vec<str> = []
+    if !args.previous.is_empty() {
+        let .Some(words) = keep_words(args.previous) else { return .Err("--previous: empty, or a quote left open") }
+        previous = move words
+    }
+    let rules = KeepRules {
+        rest_min_ms: args.rest_min, rest_max_ms: args.rest_max, stable_ms: KEEP_STABLE_MS,
+        start_grace_ms: args.start_grace, health_every_ms: args.health_every, misses: args.misses,
+        falls: args.falls, window_ms: args.window,
+    }
+    let life: u64 = keep_life_ms(rules, args.health_timeout, args.grace)
+    if args.window <= life { return .Err("--window has to be over $life ms, the longest that a start, its checks, its end and the rest can take") }
+    .Ok(KeepPlan {
+        rules, copies: args.copies, port: args.port, health: args.health.clone(),
+        previous_health: args.previous_health.clone() ?? args.health.clone(), health_timeout_ms: args.health_timeout,
+        grace_ms: args.grace, command: args.command.clone(), previous,
+    })
+}
+
+priv fn keep_say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("node2blood: keep: $text")
+}
+
+priv fn keep_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn keep_job(plan: KeepPlan, i: u64, previous: bool) -> KeepJob {
+    let port: u64 = std.u64.saturating_add(plan.port, i)
+    let number: u64 = std.u64.saturating_add(i, 1)
+    let version: str = if previous { "previous" } else { "new" }
+    let trial: bool = i >= plan.copies
+    KeepJob { i, port, trial, previous, who: if trial { "trial copy (port $port, previous)" } else { "copy $number (port $port, $version)" } }
+}
+
+/// Whether somebody accepts a connection on `port` within the time limit.
+priv fn keep_accepts(port: u64, timeout_ms: u64) -> bool needs { std.sys.Net } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port.to_u16())
+    let patience = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: (timeout_ms % 1000 * 1_000_000).to_i64() }
+    let line = std.sys.Net.connect(address, .Some(patience)) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close_quiet(move line)
+    true
+}
+
+/// Whether nobody holds `port`. Listening is refused when somebody listens on every address; on Windows it is
+/// not, so we also knock.
+priv fn keep_port_free(port: u64) -> bool needs { std.sys.Net } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port.to_u16())
+    let line = std.sys.Net.listen(address, std.sys.ListenOptions {}) catch {
+        // Any other refusal, such as a port we may not use, is for the copy itself to meet and to say.
+        std.sys.IoError { kind, .. } => return kind != (std.sys.IoKind.Other { code: std.os.EADDRINUSE })
+    }
+    std.sys.Net.close_quiet(move line)
+    !keep_accepts(port, 200)
+}
+
+/// The same, with half a second of patience: what an ended copy had started may be a moment behind it.
+priv fn keep_port_soon(port: u64, stop: std.sync.WaitFlag) -> bool needs { std.sys.Net } {
+    for _ in 0..5u64 {
+        if keep_port_free(port) { return true }
+        if stop.wait_timeout(100_000_000) { return false }
+    }
+    keep_port_free(port)
+}
+
+/// One health check. True on a 2xx, or with no path when a connection is accepted, within the time limit.
+priv fn keep_probe(port: u64, path: str, timeout_ms: u64) -> bool needs { http.Client, std.sys.Net } {
+    if path.is_empty() { return keep_accepts(port, timeout_ms) }
+    let patience = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    let asked = http.ClientRequest.get("http://127.0.0.1:$port$path").with_timeout(patience).with_max_response_bytes(1_048_576)
+    // A connection of its own: one kept from the last check may be closed by the copy just as we use it.
+    let .Some(single) = (try asked.with_header("connection", "close")).ok() else { return false }
+    let .Some(answer) = (try http.Client.execute(single)).ok() else { return false }
+    answer.status >= 200 && answer.status < 300
+}
+
+priv fn keep_spawn(words: Vec<str>, env: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(words.get_cloned(0) ?? "")
+    for i in 1..words.len() { command.args.push(words.get_cloned(i) ?? "") }
+    command.env = .Some(env.clone())
+    // Its own group: a terminal's Ctrl+C reaches only us, and ending a copy ends what it started too.
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: false })?
+}
+
+/// SIGTERM, then the grace time. What is still there afterwards is killed by the caller's `abort`.
+priv fn keep_ask_to_end(mut child: std.sys.IoChild, grace_ms: u64, who: str) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let pid: u64 = child.pid().to_u64()
+    std.sys.Process.kill(pid, KEEP_SIGTERM) ?? ()
+    // Polled on a flag nobody raises: unlike `wait_within`, this lets the other copies run meanwhile on one core.
+    let pause = std.sync.WaitFlag.new()
+    let until: u64 = std.u64.saturating_add(keep_now_ms(), grace_ms)
+    let ended: Option<std.sys.Exit> = .None
+    while ended is .None && keep_now_ms() < until {
+        let _ = pause.wait_timeout(20_000_000)
+        ended = child.try_wait() ?? .None
+    }
+    pause.close()
+    match ended {
+        .Some(how) => keep_say("$who stopped: $how"),
+        .None => keep_say("$who did not stop within $grace_ms ms: killing it"),
+    }
+}
+
+/// Why a running copy has to go, if it has to.
+priv fn keep_out(plan: KeepPlan, job: KeepJob, book: std.sync.Mutex<KeepBook>, now: u64) -> Option<str> {
+    let rules: KeepRules = plan.rules
+    if !job.trial {
+        let leaves: bool = book.with { mut b => keep_leave(mut b, rules, job.i) }
+        if !leaves { return .None }
+        return .Some(if job.previous { "makes room for the new version" } else { "makes room for the previous version" })
+    }
+    let stage: KeepStage = book.with { mut b =>
+        keep_settle(mut b, rules, now)
+        b.stage
+    }
+    match stage {
+        .Watch => .Some("is no longer needed: staying on the new version"),
+        .Back => .Some("is no longer needed: every copy runs the previous version, and stays there until keep starts again"),
+        .Trial => .None,
+        .Move => .None,
+    }
+}
+
+/// Writes one health check in the book.
+priv fn keep_note(plan: KeepPlan, job: KeepJob, pulse: KeepPulse, asked: u64, now: u64, book: std.sync.Mutex<KeepBook>) needs { std.sys.Stdio } {
+    let rules: KeepRules = plan.rules
+    if !job.trial {
+        book.with { mut b => keep_checked(mut b, rules, job.i, pulse.good) }
+        return
+    }
+    let decided: bool = book.with { mut b => keep_trial_checked(mut b, rules, pulse.good != 0, asked, now) }
+    if decided {
+        keep_say("the previous version kept answering while the new one fell ${rules.falls} more times: going back to it, one copy at a time")
+    }
+}
+
+/// Watches one running copy until it ends, hangs, or has to go.
+priv fn keep_watch(plan: KeepPlan, job: KeepJob, mut child: std.sys.IoChild, book: std.sync.Mutex<KeepBook>, stop: std.sync.WaitFlag) -> KeepEnd
+    needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let who: str = job.who.clone()
+    let path: str = if job.previous { plan.previous_health.clone() } else { plan.health.clone() }
+    let born: u64 = keep_now_ms()
+    let pulse = KeepPulse { answered: false, missed: 0 }
+    let asked: u64 = born
+    loop {
+        if stop.wait_timeout(KEEP_TICK_NS) { return .Asked }
+        let gone: Option<std.sys.Exit> = child.try_wait() catch { std.sys.IoError { .. } => return .Fell }
+        if gone is .Some(ended) {
+            keep_say("$who ended by itself: $ended")
+            return if pulse.answered { .Fell } else { .Mute }
+        }
+        let now: u64 = keep_now_ms()
+        if keep_out(plan, job, book, now) is .Some(why) {
+            keep_say("$who $why")
+            return .Asked
+        }
+        let age: u64 = std.u64.saturating_sub(now, born)
+        if std.u64.saturating_sub(now, asked) < keep_probe_gap(pulse, plan.rules, age) { continue }
+        asked = now
+        let first: bool = !pulse.answered
+        let ok: bool = keep_probe(job.port, path, plan.health_timeout_ms)
+        let condemned: bool = keep_condemned(mut pulse, plan.rules, ok, age)
+        keep_note(plan, job, pulse, asked, keep_now_ms(), book)
+        if ok && first { keep_say("$who is up") }
+        if condemned {
+            let how: str = if first { ", and never answered one" } else { "" }
+            keep_say("$who missed ${pulse.missed} health checks in a row$how: stopping it")
+            return .Fell
+        }
+    }
+}
+
+/// One life of a copy, from the start to the end of its process group.
+priv fn keep_life(plan: KeepPlan, job: KeepJob, ours: Vec<(str, str)>, book: std.sync.Mutex<KeepBook>, stop: std.sync.WaitFlag) -> KeepEnd
+    needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let who: str = job.who.clone()
+    let words: Vec<str> = if job.previous { plan.previous.clone() } else { plan.command.clone() }
+    let env: Vec<str> = keep_env(ours, job.port, std.u64.saturating_add(job.i, 1))
+    let child = keep_spawn(words, env) catch {
+        std.sys.IoError { kind, path } => {
+            keep_say("$who cannot start '$path': $kind")
+            return .Fell
+        }
+    }
+    keep_say("$who started, pid ${child.pid()}")
+    let end: KeepEnd = keep_watch(plan, job, mut child, book, stop)
+    // A copy that hangs gets the same grace as a stop; one that already ended returns at once.
+    if (child.try_wait() ?? .None) is .None { keep_ask_to_end(mut child, plan.grace_ms, who) }
+    std.sys.IoChild.abort(move child)
+    if !(end is .Mute) { return end }
+    // Somebody took the port between our look and its start: that is not a fall.
+    if keep_port_soon(job.port, stop) { .Fell } else { .Taken }
+}
+
+/// Rests before a restart; ends early on a stop, or when the copy may pass to the previous version.
+priv fn keep_rest(plan: KeepPlan, i: u64, ms: u64, book: std.sync.Mutex<KeepBook>, stop: std.sync.WaitFlag) needs { std.sys.Clock } {
+    let rules: KeepRules = plan.rules
+    let until: u64 = std.u64.saturating_add(keep_now_ms(), ms)
+    loop {
+        let now: u64 = keep_now_ms()
+        if now >= until { return }
+        let step: u64 = std.u64.saturating_mul(std.num.min(std.u64.saturating_sub(until, now), 250), 1_000_000)
+        if stop.wait_timeout(step) { return }
+        let called: bool = book.with { mut b => keep_may_pass(b, rules, i) }
+        if called { return }
+    }
+}
+
+/// Keeps copy `i` running until the stop.
+priv fn keep_copy(plan: KeepPlan, i: u64, ours: Vec<(str, str)>, book: std.sync.Mutex<KeepBook>, stop: std.sync.WaitFlag)
+    needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let rules: KeepRules = plan.rules
+    let number: u64 = std.u64.saturating_add(i, 1)
+    let streak: u64 = 0
+    let told: bool = false
+    while !stop.is_set() {
+        let port: u64 = keep_job(plan, i, false).port
+        if !keep_port_soon(port, stop) {
+            if stop.is_set() { return }
+            book.with { mut b => keep_taken(mut b, i) }
+            if !told { keep_say("copy $number waits: port $port is taken by another process, which is not ours to stop") }
+            told = true
+            let _ = stop.wait_timeout(std.u64.saturating_mul(KEEP_TAKEN_MS, 1_000_000))
+            continue
+        }
+        let born: u64 = keep_now_ms()
+        let previous: bool = book.with { mut b => keep_started(mut b, rules, i, born) }
+        let end: KeepEnd = keep_life(plan, keep_job(plan, i, previous), ours, book, stop)
+        if stop.is_set() { return }
+        if end is .Taken { continue }
+        told = false
+        if end is .Asked {
+            streak = 0
+            continue
+        }
+        let now: u64 = keep_now_ms()
+        let called_off: bool = book.with { mut b => keep_fell(mut b, rules, i, now) }
+        if called_off {
+            keep_say("the previous version fell during the move: the copies not yet moved stay on the new one")
+        }
+        streak = keep_streak(streak, std.u64.saturating_sub(now, born), rules.stable_ms)
+        let rest: u64 = keep_rest_ms(rules.rest_min_ms, rules.rest_max_ms, streak)
+        keep_say("copy $number starts again in $rest ms")
+        keep_rest(plan, i, rest, book, stop)
+    }
+}
+
+/// Runs the previous version on the spare port each time the new one keeps falling, until the stop.
+priv fn keep_trial(plan: KeepPlan, ours: Vec<(str, str)>, book: std.sync.Mutex<KeepBook>, stop: std.sync.WaitFlag)
+    needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let rules: KeepRules = plan.rules
+    let job: KeepJob = keep_job(plan, plan.copies, true)
+    while !stop.wait_timeout(KEEP_TICK_NS) {
+        let now: u64 = keep_now_ms()
+        let due: bool = book.with { mut b =>
+            keep_settle(mut b, rules, now)
+            keep_try_now(mut b, rules, now)
+        }
+        if !due { continue }
+        keep_say("the new version keeps falling: trying the previous one on port ${job.port}, without stopping anything")
+        let end: KeepEnd = if keep_port_soon(job.port, stop) { keep_life(plan, job, ours, book, stop) } else { .Taken }
+        if stop.is_set() { return }
+        if end is .Asked { continue }
+        let over: u64 = keep_now_ms()
+        let wait: u64 = book.with { mut b =>
+            if end is .Taken { keep_postpone(mut b, rules, over) } else { keep_refuse(mut b, rules, over) }
+            std.u64.saturating_sub(b.next_ms, over)
+        }
+        let why: str = if end is .Taken { "port ${job.port} is taken by another process, so the previous version cannot be tried" } else { "the previous version is not well either" }
+        keep_say("$why: staying on the new one, next try in $wait ms if it still falls")
+    }
+}
+
+/// Every copy on a thread of its own and one for the trial, this one waiting for the signal to stop.
+priv fn keep_all(plan: KeepPlan, watcher: std.sys.SignalWatcher)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let ours: Vec<(str, str)> = std.sys.Env.vars()
+    let book = std.sync.Mutex.new(keep_book(plan.copies))
+    let stop = std.sync.WaitFlag.new()
+    let threads: u64 = std.u64.saturating_add(plan.copies, if plan.previous.is_empty() { 0 } else { 1 })
+    scope {
+        let copies = fork {
+            std.tasks.for_n_unordered(threads, threads) { i =>
+                if i < plan.copies { keep_copy(plan, i, ours, book, stop) } else { keep_trial(plan, ours, book, stop) }
+            }
+        }
+        loop {
+            let got: Option<std.sys.Signal> = std.sys.Signals.wait(watcher, .Some(1_000_000_000)) catch {
+                std.sys.IoError { kind, .. } => {
+                    keep_say("cannot read signals: $kind")
+                    break
+                }
+            }
+            if got is .Some(_) { break }
+        }
+        keep_say("stopping")
+        stop.notify_all()
+        copies.join_ok()
+    }
+    stop.close()
+    let _ = std.sync.Mutex.into_inner(move book)
+}
+
+/// The signals that end us. Under `nohup` the end of the terminal is not one of them.
+priv fn keep_signals() -> Vec<std.sys.Signal> needs { std.sys.Fs } {
+    let signals: Vec<std.sys.Signal> = [.Term, .Int, .Quit]
+    let status: str = (try std.sys.Fs.read_text("/proc/self/status")).ok() ?? ""
+    if !keep_hup_ignored(status) { signals.push(.Hup) }
+    signals
+}
+
+/// 0 after SIGTERM, SIGINT, SIGQUIT or SIGHUP, 1 when the signals cannot be watched, 2 for a wrong command.
+pub fn keep(args: Keep) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    // Before any thread exists: threads inherit the signal mask.
+    let watcher = std.sys.Signals.open(keep_signals()) catch {
+        std.sys.IoError { kind, .. } => {
+            keep_say("cannot watch the signals: $kind")
+            return 1
+        }
+    }
+    defer { watcher.close() ?? () }
+    match keep_plan(args) {
+        .Err(why) => {
+            keep_say(why)
+            std.sys.Stdio.eprintln(KEEP_USAGE)
+            2
+        }
+        .Ok(plan) => {
+            keep_say("${plan.copies} copies from port ${plan.port}")
+            keep_all(plan, watcher)
+            keep_say("stopped")
+            0
+        }
+    }
+}
