@@ -430,6 +430,14 @@ pub fn keep(args: Keep) -> u8
         }
     }
     defer { watcher.close() ?? () }
+    // Whoever reads what we say may go away: that must not end us and leave the copies behind.
+    let pipe = std.sys.ignore_sigpipe_scoped() catch {
+        std.os.Errno { code } => {
+            keep_say("cannot ignore SIGPIPE: error $code")
+            return 1
+        }
+    }
+    defer std.sys.SigpipeGuard.restore(move pipe)
     match keep_plan(args) {
         .Err(why) => {
             keep_say(why)

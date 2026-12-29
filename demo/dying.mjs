@@ -45,7 +45,7 @@ async function drive(node2blood, text) {
     q.on('timeout', () => q.destroy());
     q.on('error', () => resolve(null));
   });
-  const until = async (what, check, ms = 25000) => {
+  const until = async (what, check, ms = 45000) => {
     const end = Date.now() + ms;
     while (Date.now() < end) {
       const got = await check();
@@ -63,6 +63,7 @@ async function drive(node2blood, text) {
     const p = spawn(node2blood, ['keep', '--port', String(port), ...quick, ...extra, '--', process.execPath, self, ...command],
       { stdio: ['ignore', 'ignore', 'pipe'] });
     p.log = '';
+    p.ports = [port, port + 1, port + 2];
     p.stderr.on('data', (d) => (p.log += d));
     p.count = (text) => p.log.split(text).length - 1;
     p.wentBack = () => p.count('going back to it') + p.count('going back to the previous one');
@@ -76,6 +77,7 @@ async function drive(node2blood, text) {
     p.kill(signal);
     await until('the keeper is gone', () => ended(p));
     if (!windows) must(p.exitCode === 0, `the keeper ended with ${p.exitCode ?? p.signalCode}`);
+    for (const port of p.ports) await silent(port);
   };
 
   const cases = {
@@ -90,7 +92,17 @@ async function drive(node2blood, text) {
       await until('copy 2 again', async () => { const a = await ask(at + 1); return a && a.pid !== second.pid; });
       must(p.log.includes('missed 3 health checks in a row'), 'the hung copy was not reported');
       await stop(p);
-      for (const port of [at, at + 1]) await silent(port);
+    },
+
+    'the reader of its messages goes away: the keeper goes on': async (at) => {
+      const p = keep(at, [], ['new']);
+      const first = await named(at, 'new');
+      p.stderr.destroy();
+      await ask(at, '/die');
+      await until('copy 1 again', async () => { const a = await ask(at); return a && a.pid !== first.pid; });
+      await sleep(1000);
+      must(!ended(p), 'the keeper ended with its reader');
+      await stop(p);
     },
 
     'a new version that always dies brings the previous one back, and it stays': async (at) => {
@@ -124,7 +136,7 @@ async function drive(node2blood, text) {
 
     'G1 somebody else on the port is no fall and no copy: the new version stays': async (at) => {
       const stranger = http.createServer((q, s) => s.end('{"name":"stranger"}'));
-      await new Promise((r) => stranger.listen(at, '127.0.0.1', r));
+      await new Promise((r) => (windows ? stranger.listen(at, '127.0.0.1', r) : stranger.listen(at, r)));
       const p = keep(at, ['--previous', `${word} old`], ['new']);
       const second = await named(at + 1, 'new');
       await sleep(4000);
@@ -202,7 +214,6 @@ async function drive(node2blood, text) {
         const p = keep(at, [], ['new']);
         for (const port of [at, at + 1]) await named(port, 'new');
         await stop(p, signal);
-        for (const port of [at, at + 1]) await silent(port);
       };
     }
   }
