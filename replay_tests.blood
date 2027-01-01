@@ -16,9 +16,9 @@ test "a log gives its reads once, with spaces and parameters as they were asked"
 }
 
 test "a missing page, another body and a cut body are differences" {
-    assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("abc").view_of()) is .None
-    assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("abX").view_of()) == .Some("parts at byte 2: 'c' / 'X'")
-    assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("ab").view_of()) == .Some("parts at byte 2: 'c' / ''")
+    assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("abc").view_of(), false) is .None
+    assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("abX").view_of(), false) == .Some("parts at byte 2: 'c' / 'X'")
+    assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("ab").view_of(), false) == .Some("parts at byte 2: 'c' / ''")
     let ignored: Vec<str> = ["date"]
     let good = http.ClientResponse { status: 200 }
     assert gaps(good, http.ClientResponse { status: 200 }, ignored, false).is_empty()
@@ -152,10 +152,10 @@ test "a silent service is an error" {
 }
 
 test "a difference in an accent can be read, and a byte is not confused with its own spelling" {
-    let accent = body_gap(std.bytes.of_str("perché").view_of(), std.bytes.of_str("perchè").view_of())
+    let accent = body_gap(std.bytes.of_str("perché").view_of(), std.bytes.of_str("perchè").view_of(), false)
     assert accent == .Some("parts at byte 6: '\\xa9' / '\\xa8'")
     let zero: Vec<u8> = [0u8]
-    assert body_gap(std.bytes.of_str("\\x00").view_of(), zero.view_of()) == .Some("parts at byte 0: '\\\\x00' / '\\x00'")
+    assert body_gap(std.bytes.of_str("\\x00").view_of(), zero.view_of(), false) == .Some("parts at byte 0: '\\\\x00' / '\\x00'")
 }
 
 test "the values of a query are hidden, and its names stay" {
@@ -194,4 +194,37 @@ test "what the command prints holds no value of the list" {
         let said: str = std.text.from_utf8(std.sys.Stdio.Capture.stdout_bytes())?
         assert said.contains("differs  /r?token=*** (line 1)  status 200 / 404") && said.contains("skipped  /bad?t=*** (line 2)") && !said.contains("cret")
     }
+}
+
+test "no header, however it is written, shows a hidden value" {
+    for (name, was) in [
+        ("location", "/r?n=a b&t=s3cret"), ("location", "/r?n=\"x\"&t=s3cret"), ("location", "/r?n=a>b&t=s3cret"), ("link", "</r?t=s3cret>; rel=next, </q?n=a>b&t=s3cret>"),
+        ("set-cookie", "a=1; Path=/, sid=s3cret; HttpOnly"), ("set-cookie", "sid=\"ab;s3cret\"; HttpOnly"), ("set-cookie", "s3cret"), ("set-cookie", "a=1; s3cret; Secure=s3cret"),
+        ("set-cookie", "a=1; Path=/?t=s3cret"), ("set-cookie", "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT, sid=s3cret"),
+    ] {
+        let old = visit("")
+        old.headers.set(name, was) catch { _ => { assert false } }
+        let found = gaps(old, visit(""), [], false)
+        assert found.len() == 1
+        for g in found { assert !g.why.contains("s3cret") }
+    }
+}
+
+test "the attributes of a cookie are shown" {
+    let old = visit("sid=s3cret; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; SameSite=Lax; Secure; HttpOnly")
+    for g in gaps(old, visit("sid=s3cret; Path=/"), [], false) {
+        assert g.why == "'sid=***; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; SameSite=Lax; Secure; HttpOnly' / 'sid=***; Path=/'"
+    }
+}
+
+test "a body that repeats an address does not show its values" {
+    for (was, now) in [
+        ("Found. Redirecting to /in?token=s3cret1", "Found. Redirecting to /in?token=s3cret2"), ("<a href=\"/in?t=s3cret1&u=s3cret\">", "<a href=\"/on?t=s3cret1&u=s3cret\">"),
+        ("see /in?s3cret1 now", "see /in?s3cret2 now"), ("x", "y /in?s3cret"),
+    ] {
+        let .Some(hidden) = body_gap(std.bytes.of_str(was).view_of(), std.bytes.of_str(now).view_of(), false) else { assert false; return }
+        assert !hidden.contains("cret") && !hidden.contains("et1") && hidden.contains("***")
+        let .Some(_) = body_gap(std.bytes.of_str(was).view_of(), std.bytes.of_str(now).view_of(), true) else { assert false; return }
+    }
+    assert body_gap(std.bytes.of_str("who? me").view_of(), std.bytes.of_str("who? you").view_of(), false) == .Some("parts at byte 5: 'me' / 'you'")
 }

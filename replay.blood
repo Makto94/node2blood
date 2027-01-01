@@ -122,7 +122,7 @@ priv fn peek(bytes: [u8], i: u64) -> Option<u8> {
 }
 
 /// Where two bodies part, with a few bytes of each; `None` when they are the same.
-pub fn body_gap(old: [u8], new: [u8]) -> Option<str> {
+pub fn body_gap(old: [u8], new: [u8], show: bool) -> Option<str> {
     if old == new { return .None }
     let at: u64 = 0
     while peek(old, at) is .Some(b) {
@@ -130,7 +130,7 @@ pub fn body_gap(old: [u8], new: [u8]) -> Option<str> {
         if b != other { break }
         at = std.u64.saturating_add(at, 1)
     }
-    .Some("parts at byte $at: ${snippet(old, at, 24)} / ${snippet(new, at, 24)}")
+    .Some("parts at byte $at: ${piece(old, at, show)} / ${piece(new, at, show)}")
 }
 
 /// Up to `most` bytes from `at`; what is not printable ASCII is written as `\xNN`, and a backslash is doubled.
@@ -168,8 +168,8 @@ priv fn raw_values(answer: http.ClientResponse, name: str) -> Vec<Vec<u8>> {
 priv const STARS: str = "***"
 
 /// `bytes` with `***` for every value after a `?` or a `#`: the names stay. A piece without `=` is hidden whole, as it
-/// may be a token. In a header the address ends at a space, a quote or a `>`; in an address of the list, never.
-priv fn veil_query(bytes: [u8], in_header: bool) -> Vec<u8> {
+/// may be a token. Nothing ends the query, not even a space or a quote: a badly written one would show its end.
+priv fn veil_query(bytes: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     let in_query: bool = false
     // What stands for the piece being read: nothing yet, its name so far, or stars already written.
@@ -181,13 +181,11 @@ priv fn veil_query(bytes: [u8], in_header: bool) -> Vec<u8> {
             in_query = b == '?' || b == '#'
             continue
         }
-        let ends: bool = in_header && (b == ' ' || b == '"' || b == '>')
-        if b == '&' || b == '#' || ends {
+        if b == '&' || b == '#' {
             if !hidden && !name.is_empty() { for c in std.bytes.of_str(STARS) { out.push(c) } }
             out.push(b)
             name.clear()
             hidden = false
-            in_query = !ends
         } else if b == '=' && !hidden {
             for c in name { out.push(c) }
             out.push(b)
@@ -199,25 +197,52 @@ priv fn veil_query(bytes: [u8], in_header: bool) -> Vec<u8> {
     out
 }
 
-/// A `Set-Cookie` with `***` for its value: the name and the attributes stay.
+/// The attributes of a cookie that are printed, in lower case.
+priv const COOKIE_WORDS: str = " path domain expires max-age samesite secure httponly partitioned priority "
+
+/// A `Set-Cookie` with its name and the attributes everybody knows; `***` stands for the value and for anything else.
 priv fn veil_cookie(bytes: [u8]) -> Vec<u8> {
-    let end: u64 = 0
-    let equals: Option<u64> = .None
-    while peek(bytes, end) is .Some(b) {
-        if b == ';' { break }
-        if b == '=' && equals is .None { equals = .Some(end) }
-        end = std.u64.saturating_add(end, 1)
+    let text: str = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return std.bytes.of_str(STARS) }
+    let out: Vec<str> = []
+    for part in text.split(";") {
+        let words: Vec<str> = part.split("=")
+        let name: str = (words.get_cloned(0) ?? "").trim().clone()
+        let value: str = words.get_cloned(1) ?? ""
+        if out.is_empty() {
+            out.push(if words.len() > 1 { "$name=$STARS" } else { STARS.clone() })
+            continue
+        }
+        // A comma would begin another cookie, except inside a date.
+        let flag: bool = " secure httponly partitioned ".contains(" ${name.lower()} ")
+        let plain: bool = words.len() < (if flag { 2 } else { 3 }) && !value.contains("?") && (!value.contains(",") || name.lower() == "expires")
+        let known: bool = !name.contains(" ") && COOKIE_WORDS.contains(" ${name.lower()} ")
+        out.push(if known && plain { part.trim().clone() } else { STARS.clone() })
     }
+    std.bytes.of_str(std.text.join(out, "; "))
+}
+
+/// Up to 24 bytes of a body from `at`, with `***` for what follows a `?` up to a space, a quote or a `<`: a page that
+/// sends elsewhere often repeats the address. The `?` may come before `at`.
+priv fn piece(bytes: [u8], at: u64, show: bool) -> str {
+    if show { return snippet(bytes, at, 24) }
     let out: Vec<u8> = []
-    if equals is .Some(at) { for b in bytes[..at] { out.push(b) }; out.push('=') }
-    for c in std.bytes.of_str(STARS) { out.push(c) }
-    for b in bytes[end..] { out.push(b) }
-    out
+    let in_query: bool = false
+    let end: u64 = std.num.min(std.u64.saturating_add(at, 24), bytes.len())
+    for i in 0..end {
+        let .Some(b) = peek(bytes, i) else { break }
+        let ends: bool = b <= ' ' || b == '"' || b == '\'' || b == '<'
+        if ends { in_query = false }
+        if i >= at {
+            if !in_query { out.push(b) } else if !std.bytes.ends_with(out.view_of(), STARS) { for c in std.bytes.of_str(STARS) { out.push(c) } }
+        }
+        if b == '?' { in_query = true }
+    }
+    snippet(out.view_of(), 0, 48)
 }
 
 /// An address of the list as it is printed.
 pub fn veiled(path: str) -> str {
-    std.text.from_utf8(veil_query(std.bytes.of_str(path).view_of(), false)) catch { std.Malformed { .. } => "***" }
+    std.text.from_utf8(veil_query(std.bytes.of_str(path).view_of())) catch { std.Malformed { .. } => "***" }
 }
 
 priv fn shown(name: str, values: Vec<Vec<u8>>, show: bool) -> str {
@@ -226,7 +251,7 @@ priv fn shown(name: str, values: Vec<Vec<u8>>, show: bool) -> str {
     // The attributes of a cookie come after its value.
     let most: u64 = if cookie { 160 } else { 24 }
     for v in values {
-        let text: Vec<u8> = if show { v.clone() } else if cookie { veil_cookie(v.view_of()) } else { veil_query(v.view_of(), true) }
+        let text: Vec<u8> = if show { v.clone() } else if cookie { veil_cookie(v.view_of()) } else { veil_query(v.view_of()) }
         out.push(snippet(text.view_of(), 0, most))
     }
     if out.is_empty() { "missing" } else { std.text.join(out, ", ") }
@@ -254,7 +279,7 @@ pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str
         if ignored.contains(name) || old.headers.contains(name) || has_part(out, name) { continue }
         out.push(Gap { part: name, why: "only in the new one" })
     }
-    if body_gap(old.body.view_of(), new.body.view_of()) is .Some(why) {
+    if body_gap(old.body.view_of(), new.body.view_of(), show) is .Some(why) {
         out.push(Gap { part: "body", why })
     }
     out

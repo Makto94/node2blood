@@ -115,9 +115,10 @@ second time. A part that the old one changes by itself, such as a request id, ca
 | `--timeout MS` | how long to wait for one answer | `10000` |
 | `--show-values` | print the values of queries and cookies too | hidden |
 
-**What you can share.** The values after a `?` or a `#` and the values of `Set-Cookie` are printed as `***`, with the line of the list where
-the address is. The rest is printed as it is: the path itself, which may hold a token such as `/reset/8f3a…`, up to 24 bytes of the other
-headers and of the body where the two part. Read the output before you send it to somebody.
+**What you can share.** These are printed as `***`, with the line of the list where the address is: what follows a `?` or a `#` in an
+address or in a header, what follows a `?` in the body until a space or a quote, and everything in a `Set-Cookie` but its name and the usual
+attributes. The rest is printed as it is: the path itself, which may hold a token such as `/reset/8f3a…`, and up to 24 bytes of the other
+headers and of the body where the two part, such as a token in a JSON answer. Read the output before you send it to somebody.
 
 **Every address is really asked**, of both services, and of the old one again after a difference. A link that works once, to confirm an
 email or to enter without a password, is used up, and one that cancels something cancels it. Take them out of the list.
