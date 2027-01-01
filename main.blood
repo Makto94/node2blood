@@ -14,6 +14,8 @@ pub struct Replay {
     limit: u64,
     @cli.Command(help: "How long to wait for one answer, in milliseconds", default: "10000")
     timeout: u64,
+    @cli.Command(help: "Print the values of queries and cookies too: they can let somebody in")
+    show_values: bool,
     @cli.Command(positional: true, help: "A list of paths or an access log")
     file: str,
 }
@@ -45,14 +47,19 @@ pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Rando
         std.sys.Stdio.eprintln("node2blood: --old and --new are the same address: nothing to compare")
         return 2
     }
-    let plan = ReplayPlan { old, new, ignored, timeout_ms: args.timeout }
+    let plan = ReplayPlan { old, new, ignored, timeout_ms: args.timeout, show: args.show_values }
+    std.sys.Stdio.eprintln("node2blood: every address is really asked of both services, and again of the old one after a difference: a link that works once is used up")
     let same: u64 = 0
     let wrong: u64 = 0
     let unstable: u64 = 0
     let asked: u64 = 0
     let not_asked: u64 = 0
     let list = paths_of(text)?
-    for path in list.paths {
+    for i in 0..list.paths.len() {
+        let .Some(path) = list.paths.get_cloned(i) else { break }
+        let line: u64 = list.lines.get_cloned(i) ?? 0
+        let veil: str = veiled(path)
+        let name: str = if args.show_values || veil == path { path.clone() } else { "$veil (line $line)" }
         if args.limit != 0 && asked >= args.limit {
             not_asked = std.u64.saturating_add(not_asked, 1)
             continue
@@ -62,20 +69,20 @@ pub fn replay(args: Replay) -> u8 needs { http.Client, std.sys.Fs, std.sys.Rando
             .Same => { same = std.u64.saturating_add(same, 1) }
             .Unstable(why) => {
                 unstable = std.u64.saturating_add(unstable, 1)
-                std.sys.Stdio.write_out("unstable $path  $why\n")?
+                std.sys.Stdio.write_out("unstable $name  $why\n")?
             }
             .Skipped(why) => {
                 asked = std.u64.saturating_sub(asked, 1)
                 not_asked = std.u64.saturating_add(not_asked, 1)
-                std.sys.Stdio.write_out("skipped  $path  $why\n")?
+                std.sys.Stdio.write_out("skipped  $name  $why\n")?
             }
             .Differs(why) => {
                 wrong = std.u64.saturating_add(wrong, 1)
-                std.sys.Stdio.write_out("differs  $path  $why\n")?
+                std.sys.Stdio.write_out("differs  $name  $why\n")?
             }
             .Silent(why) => {
                 wrong = std.u64.saturating_add(wrong, 1)
-                std.sys.Stdio.write_out("silent   $path  $why\n")?
+                std.sys.Stdio.write_out("silent   $name  $why\n")?
             }
         }
     }
@@ -93,7 +100,7 @@ pub fn replay_exit(asked: u64, wrong: u64, open: u64) -> u8 {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.awslc.Sys, tls.awslc.Live } {
         let args: Vec<str> = std.os.args()
         let command: str = args.get_cloned(0) ?? ""
         if command != "replay" && command != "scan" && command != "keep" {

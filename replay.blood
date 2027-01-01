@@ -9,6 +9,8 @@ pub struct ReplayPlan {
     /// Header names left out of the comparison, in lower case.
     ignored: Vec<str>,
     timeout_ms: u64,
+    /// Whether the values of queries and cookies are printed.
+    show: bool,
 }
 
 /// What happened to one address.
@@ -44,14 +46,18 @@ pub fn path_of_line(line: str) -> Option<str> {
 /// The addresses of a list, and how many of its lines gave none.
 pub struct Asked {
     paths: Vec<str>,
+    /// The line of the list where each one was first seen, from 1.
+    lines: Vec<u64>,
     left_out: u64,
 }
 
 /// Every distinct path, in the order it first appears. A byte order mark at the start is not part of the first line.
 pub fn paths_of(text: str) -> Asked needs { std.sys.Random } fails { std.sys.IoError } {
     let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
-    let out = Asked { paths: [], left_out: 0 }
+    let at: u64 = 0
+    let out = Asked { paths: [], lines: [], left_out: 0 }
     for line in text.replace("\u{feff}", "").lines() {
+        at = std.u64.saturating_add(at, 1)
         if line.trim().is_empty() { continue }
         let .Some(path) = path_of_line(line) else {
             out.left_out = std.u64.saturating_add(out.left_out, 1)
@@ -60,6 +66,7 @@ pub fn paths_of(text: str) -> Asked needs { std.sys.Random } fails { std.sys.IoE
         if seen.contains(path) { continue }
         seen.insert(path.clone(), true)
         out.paths.push(path)
+        out.lines.push(at)
     }
     out
 }
@@ -79,7 +86,7 @@ pub fn can_be_sent(path: str) -> bool {
     for i in 0..bytes.len() {
         let .Some(b) = peek(bytes.view_of(), i) else { return false }
         if b <= 0x20u8 || b >= 0x7fu8 { return false }
-        let one: str = snippet(bytes.view_of()[i..], 0)[1..2].clone()
+        let one: str = snippet(bytes.view_of()[i..], 0, 1)[1..2].clone()
         if "#\\\"<>^`{|}".contains(one) { return false }
         if one == "?" { in_query = true }
         if !in_query && (one == "[" || one == "]") { return false }
@@ -99,6 +106,7 @@ priv fn silence(who: str, e: http.ClientError) -> Verdict {
         .Response { kind: .BodyTooLarge { max, .. }, .. } => .Silent("the $who service answered with more than $max bytes: too large to compare"),
         .Response { .. } => .Silent("the $who service gave an answer that cannot be read"),
         .Request { kind: .Timeout { .. }, .. } => .Silent("the $who service gave no answer in time"),
+        .Request { kind: .Tls { .. }, .. } => .Silent("no safe connection with the $who service: is its certificate for this name, from a known authority, and does it speak TLS 1.3?"),
         .Request { .. } => .Silent("the $who service gave no answer"),
     }
 }
@@ -122,13 +130,13 @@ pub fn body_gap(old: [u8], new: [u8]) -> Option<str> {
         if b != other { break }
         at = std.u64.saturating_add(at, 1)
     }
-    .Some("parts at byte $at: ${snippet(old, at)} / ${snippet(new, at)}")
+    .Some("parts at byte $at: ${snippet(old, at, 24)} / ${snippet(new, at, 24)}")
 }
 
-/// Up to 24 bytes from `at`; what is not printable ASCII is written as `\xNN`, and a backslash is doubled.
-priv fn snippet(bytes: [u8], at: u64) -> str {
+/// Up to `most` bytes from `at`; what is not printable ASCII is written as `\xNN`, and a backslash is doubled.
+priv fn snippet(bytes: [u8], at: u64, most: u64) -> str {
     let kept: Vec<u8> = []
-    for step in 0..24u64 {
+    for step in 0..most {
         let .Some(b) = peek(bytes, std.u64.saturating_add(at, step)) else { break }
         if b >= 0x20u8 && b < 0x7fu8 {
             if b == 0x5cu8 { kept.push(b) }
@@ -137,7 +145,7 @@ priv fn snippet(bytes: [u8], at: u64) -> str {
             for c in [0x5cu8, 0x78u8, hex_digit(b / 16), hex_digit(b % 16)] { kept.push(c) }
         }
     }
-    let text: str = std.text.from_utf8_slice(kept.view_of()) catch { std.Malformed { .. } => "" }
+    let text: str = std.text.from_utf8_slice(kept.view_of()) catch { std.Malformed { .. } => "(unreadable)" }
     "'$text'"
 }
 
@@ -157,14 +165,81 @@ priv fn raw_values(answer: http.ClientResponse, name: str) -> Vec<Vec<u8>> {
     out
 }
 
-priv fn shown(values: Vec<Vec<u8>>) -> str {
+priv const STARS: str = "***"
+
+/// `bytes` with `***` for every value after a `?` or a `#`: the names stay. A piece without `=` is hidden whole, as it
+/// may be a token. In a header the address ends at a space, a quote or a `>`; in an address of the list, never.
+priv fn veil_query(bytes: [u8], in_header: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let in_query: bool = false
+    // What stands for the piece being read: nothing yet, its name so far, or stars already written.
+    let name: Vec<u8> = []
+    let hidden: bool = false
+    for b in bytes {
+        if !in_query {
+            out.push(b)
+            in_query = b == '?' || b == '#'
+            continue
+        }
+        let ends: bool = in_header && (b == ' ' || b == '"' || b == '>')
+        if b == '&' || b == '#' || ends {
+            if !hidden && !name.is_empty() { for c in std.bytes.of_str(STARS) { out.push(c) } }
+            out.push(b)
+            name.clear()
+            hidden = false
+            in_query = !ends
+        } else if b == '=' && !hidden {
+            for c in name { out.push(c) }
+            out.push(b)
+            for c in std.bytes.of_str(STARS) { out.push(c) }
+            hidden = true
+        } else if !hidden { name.push(b) }
+    }
+    if !hidden && !name.is_empty() { for c in std.bytes.of_str(STARS) { out.push(c) } }
+    out
+}
+
+/// A `Set-Cookie` with `***` for its value: the name and the attributes stay.
+priv fn veil_cookie(bytes: [u8]) -> Vec<u8> {
+    let end: u64 = 0
+    let equals: Option<u64> = .None
+    while peek(bytes, end) is .Some(b) {
+        if b == ';' { break }
+        if b == '=' && equals is .None { equals = .Some(end) }
+        end = std.u64.saturating_add(end, 1)
+    }
+    let out: Vec<u8> = []
+    if equals is .Some(at) { for b in bytes[..at] { out.push(b) }; out.push('=') }
+    for c in std.bytes.of_str(STARS) { out.push(c) }
+    for b in bytes[end..] { out.push(b) }
+    out
+}
+
+/// An address of the list as it is printed.
+pub fn veiled(path: str) -> str {
+    std.text.from_utf8(veil_query(std.bytes.of_str(path).view_of(), false)) catch { std.Malformed { .. } => "***" }
+}
+
+priv fn shown(name: str, values: Vec<Vec<u8>>, show: bool) -> str {
     let out: Vec<str> = []
-    for v in values { out.push(snippet(v.view_of(), 0)) }
+    let cookie: bool = name == "set-cookie"
+    // The attributes of a cookie come after its value.
+    let most: u64 = if cookie { 160 } else { 24 }
+    for v in values {
+        let text: Vec<u8> = if show { v.clone() } else if cookie { veil_cookie(v.view_of()) } else { veil_query(v.view_of(), true) }
+        out.push(snippet(text.view_of(), 0, most))
+    }
     if out.is_empty() { "missing" } else { std.text.join(out, ", ") }
 }
 
+/// The two values of a header. When they look the same as printed, it says that they are not.
+priv fn both(name: str, was: Vec<Vec<u8>>, now: Vec<Vec<u8>>, show: bool) -> str {
+    let (one, other) = (shown(name, was, show), shown(name, now, show))
+    if one == other { "$one / $other (they differ in what is not shown)" } else { "$one / $other" }
+}
+
 /// Every part in which two answers disagree, the status first.
-pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str>) -> Vec<Gap> {
+pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str>, show: bool) -> Vec<Gap> {
     let out: Vec<Gap> = []
     if old.status != new.status { out.push(Gap { part: "status", why: "${old.status} / ${new.status}" }) }
     for h in old.headers.entries() {
@@ -172,7 +247,7 @@ pub fn gaps(old: http.ClientResponse, new: http.ClientResponse, ignored: Vec<str
         if ignored.contains(name) || has_part(out, name) { continue }
         let was = raw_values(old, name)
         let now = raw_values(new, name)
-        if was != now { out.push(Gap { part: name, why: "${shown(was)} / ${shown(now)}" }) }
+        if was != now { out.push(Gap { part: name, why: both(name, was, now, show) }) }
     }
     for h in new.headers.entries() {
         let name: str = h.name.lower()
@@ -206,8 +281,8 @@ pub fn compare(plan: ReplayPlan, path: str) -> Verdict needs { http.Client } {
     if !can_be_sent(path) { return .Skipped("it cannot be a request address as written: percent-encode it (`%` alone is `%25`, `#` never reaches a server), or compare it by hand with curl") }
     let old = ask(plan.old, path, plan.timeout_ms) catch { e => return silence("old", e) }
     let new = ask(plan.new, path, plan.timeout_ms) catch { e => return silence("new", e) }
-    let seen = gaps(old, new, plan.ignored)
+    let seen = gaps(old, new, plan.ignored, plan.show)
     if seen.is_empty() { return .Same }
     let again = ask(plan.old, path, plan.timeout_ms) catch { e => return silence("old", e) }
-    judge(seen, gaps(old, again, plan.ignored))
+    judge(seen, gaps(old, again, plan.ignored, plan.show))
 }

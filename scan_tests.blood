@@ -172,3 +172,12 @@ test "the exit code says certified, not certified and cut file apart" {
         assert scan_exit(clean, std.u64.saturating_sub(clean.len(), 1))? == 2
     } }
 }
+
+test "the names are read as 0.0.28 writes them too" {
+    provide { std.sys.Random.Fixed } {
+        let now: str = SCAN_CLEAN.replace("#aa11\\00", "\\00").replace("#bb22\\00", "\\00")
+        assert now != SCAN_CLEAN
+        assert scan_kinds([now.replace("MARK", "br label %bb_2")], "app.clean")? == "certified"
+        assert scan_kinds([now.replace("MARK", "call void @__blood_trap_bounds(ptr @.site_.fn_aa11_7, i64 1, i64 2) #1\n  unreachable")], "app.clean")? == "index out of range"
+    }
+}

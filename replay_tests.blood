@@ -21,8 +21,8 @@ test "a missing page, another body and a cut body are differences" {
     assert body_gap(std.bytes.of_str("abc").view_of(), std.bytes.of_str("ab").view_of()) == .Some("parts at byte 2: 'c' / ''")
     let ignored: Vec<str> = ["date"]
     let good = http.ClientResponse { status: 200 }
-    assert gaps(good, http.ClientResponse { status: 200 }, ignored).is_empty()
-    assert gaps(good, http.ClientResponse { status: 404 }, ignored).len() == 1
+    assert gaps(good, http.ClientResponse { status: 200 }, ignored, false).is_empty()
+    assert gaps(good, http.ClientResponse { status: 404 }, ignored, false).len() == 1
 }
 
 test "what the old service changes by itself does not hide a missing page" {
@@ -47,7 +47,7 @@ test "a slash at the end of a service is not part of its address" {
 }
 
 priv fn order(old: str, new: str) -> Replay {
-    Replay { old: old.clone(), new: new.clone(), ignore: "date", limit: 0, timeout: 1000, file: "list.txt" }
+    Replay { old: old.clone(), new: new.clone(), ignore: "date", limit: 0, timeout: 1000, show_values: false, file: "list.txt" }
 }
 
 priv fn reply(url: str, status: u16) -> http.StubRoute {
@@ -73,7 +73,7 @@ test "the whole command: what it asks, what it says and how it ends" {
 
 /// How the command ends when the old service answers with `first` and then `again`, and the new one with `new`.
 priv fn ends(first: http.ClientResponse, new: http.ClientResponse, again: http.ClientResponse) -> str {
-    match judge(gaps(first, new, []), gaps(first, again, [])) {
+    match judge(gaps(first, new, [], false), gaps(first, again, [], false)) {
         .Same => "same",
         .Differs(_) => "differs",
         .Unstable(_) => "unstable",
@@ -108,9 +108,9 @@ test "a header that is not UTF-8 is compared too" {
     odd.headers.set_bytes("x-l", [0x63u8, 0xe9u8]) catch { _ => { assert false } }
     let other = visit("")
     other.headers.set_bytes("x-l", [0x63u8, 0xe8u8]) catch { _ => { assert false } }
-    assert gaps(odd, odd, []).is_empty()
-    assert gaps(odd, visit(""), []).len() == 1
-    assert gaps(odd, other, []).len() == 1
+    assert gaps(odd, odd, [], false).is_empty()
+    assert gaps(odd, visit(""), [], false).len() == 1
+    assert gaps(odd, other, [], false).len() == 1
 }
 
 test "an address that was not asked never ends with 0" {
@@ -156,4 +156,42 @@ test "a difference in an accent can be read, and a byte is not confused with its
     assert accent == .Some("parts at byte 6: '\\xa9' / '\\xa8'")
     let zero: Vec<u8> = [0u8]
     assert body_gap(std.bytes.of_str("\\x00").view_of(), zero.view_of()) == .Some("parts at byte 0: '\\\\x00' / '\\x00'")
+}
+
+test "the values of a query are hidden, and its names stay" {
+    for (path, text) in [
+        ("/a", "/a"), ("/reset?token=s3cret&x=1", "/reset?token=***&x=***"), ("/in?s3cret", "/in?***"), ("/a?", "/a?"), ("/a?b=", "/a?b=***"), ("/a?b=s3&&s3cret&c=s=3", "/a?b=***&&***&c=***"),
+        ("/a?b=s3?s3", "/a?b=***"), ("/a#s3cret", "/a#***"), ("/a?b=s3#t=s3", "/a?b=***#t=***"), ("/a?b=s3 cret", "/a?b=***"), ("/a?b=s\"3", "/a?b=***"),
+    ] { assert veiled(path) == text }
+}
+
+test "nothing secret is printed unless it is asked for" {
+    let old = visit("sid=s3cret-old; Path=/; HttpOnly")
+    old.headers.set("location", "/in?token=s3cret-old") catch { _ => { assert false } }
+    let new = visit("sid=s3cret-new; Path=/")
+    new.headers.set("location", "/in?token=s3cret-new") catch { _ => { assert false } }
+    let hidden = ""
+    for g in gaps(old, new, [], false) { hidden.push("${g.part} ${g.why}\n") }
+    assert !hidden.contains("s3cret") && hidden.contains("sid=***; Path=/; HttpOnly") && hidden.contains("/in?token=***")
+    assert hidden.contains("they differ in what is not shown")
+    let open = ""
+    for g in gaps(old, new, [], true) { open.push(g.why) }
+    assert open.contains("s3cret-old") && open.contains("s3cret-new")
+}
+
+test "an address with hidden values is found by its line" {
+    provide { std.sys.Random.Fixed } {
+        let list = paths_of("/a\n\nnot a path\n/a\n/b?t=1\n")?
+        assert list.paths == ["/a", "/b?t=1"] && list.lines == [1, 5]
+    }
+}
+
+test "what the command prints holds no value of the list" {
+    let routes: Vec<http.StubRoute> = [reply("http://old/r?token=s3cret", 200), reply("http://new/r?token=s3cret", 404), reply("http://old/r?token=s3cret", 200)]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig { routes }) } {
+        std.sys.write_text("list.txt", "/r?token=s3cret\n/bad?t=s3 cret\n")?
+        assert replay(order("http://old", "http://new"))? == 1
+        let said: str = std.text.from_utf8(std.sys.Stdio.Capture.stdout_bytes())?
+        assert said.contains("differs  /r?token=*** (line 1)  status 200 / 404") && said.contains("skipped  /bad?t=*** (line 2)") && !said.contains("cret")
+    }
 }

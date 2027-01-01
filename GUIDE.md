@@ -1,7 +1,7 @@
 # From Node to Blood without breaking the site
 
 For a developer with a Node backend in production. It comes from moving the backend of one of our
-sites, a football statistics site, off Node, and from a smaller move on another project. Blood 0.0.23, December 2026.
+sites, a football statistics site, off Node, and from a smaller move on another project, with Blood 0.0.23 in December 2026. The chapter on security is for 0.0.28.
 
 Blood is early pre-alpha. This guide promises no speed: it is about not breaking what works.
 
@@ -11,8 +11,7 @@ Blood is early pre-alpha. This guide promises no speed: it is about not breaking
   A new language does not shorten that wait.
 - It runs only a few times a day.
 - It needs a framework such as Next.js, Django or React.
-- It handles money, sign-in, migrations or personal data: Blood's authors declare its cryptography
-  and TLS unaudited.
+- It handles money, sign-in, migrations or personal data: read [Security](#security-what-to-trust-and-what-to-leave-in-node) first.
 - It talks to a server that only accepts TLS 1.2: the Blood client speaks TLS 1.3 only.
 - It needs an HTTP proxy: the official HTTP package had no `CONNECT` when we read it in late December 2026.
 - It needs a browser for scraping, large zip files, or a BullMQ queue (there is no client).
@@ -61,8 +60,8 @@ people feel; the rest was API calls and internal clicks.
 Before porting, build a minimal program that touches the database driver, TLS, the headers
 your front server sends and the target machine. Run the real release build, not only the check.
 
-- The Blood 0.0.23 server accepts 32 request headers, 8 KiB in total, and the limit cannot be raised in that version.
-  Beyond it answers `431`. Pass only the headers you read from the front server.
+- The Blood server accepts 32 request headers and answers `431` beyond. In 0.0.23 the limit is fixed; 0.0.28 has `max_headers` and
+  `max_head` in `http.Config`. Pass only the headers you read from the front server.
 - The HTTP package answers `400`, `408`, `413`, `414`, `417`, `431`, `501` and `505` on its own, without
   going through your code. While the old service is still behind, fall back on all of them.
 - By default Blood builds for x86-64-v3 and requires AVX2 (`BLOOD_CPU=generic` removes the requirement).
@@ -122,6 +121,7 @@ Write down every difference you want, one by one, with its reason. A new `404` c
 
 Read the `unstable` lines: a body that changes at every request cannot be compared.
 `replay` has no list of accepted differences: move those addresses to a second file and write why next to them.
+Queries and cookies are printed without their values. It really asks: take out links that work once, such as those that confirm an email.
 It only sends `GET`: check `HEAD`, `POST` and unknown methods by hand. Addresses have to be percent-encoded.
 
 **Our mistake.** With Next switched off, 4% of the players gave `404`: the name had a space (`%20`)
@@ -207,6 +207,36 @@ to start when the sources it was ported from have changed, and the old server an
 **Cost:** between a release at 02:44 and 08:47 the savings were gone, with no error to tell us.
 After each release, check that the new service is really the one answering.
 
+## Security: what to trust, and what to leave in Node
+
+Blood 0.0.28 lets a program choose who does its cryptography. In `main` you provide one of the two:
+
+| | `crypto.Unaudited`, `tls.Unaudited` | `crypto.awslc`, `tls.awslc` |
+|---|---|---|
+| Who wrote it | Blood's authors, in Blood | AWS-LC and the reference Argon2, maintained C libraries |
+| What is not proven | all of it | the bindings between Blood and the libraries |
+| Runs on | everything Blood builds for | not Alpine (musl), not Windows on ARM, not WebAssembly |
+| Use it for | trials | anything with people behind it, if you accept the line above |
+
+Code that calls `std.crypto` or `std.hash` directly does not go through that choice: it is always Blood's own. Look for it in what you port.
+
+- **Leave HTTPS for visitors to nginx or Caddy.** The Blood service listens on `127.0.0.1`.
+- **Outgoing connections are TLS 1.3 only.** Try each service you call before you port the code that calls it.
+- **Passwords.** `crypto.argon2` reads what Node wrote with Argon2id, if you keep memory, passes, lanes and salt. There is no bcrypt and no
+  scrypt in `crypto.Crypto`: leave that sign-in in Node, or save an Argon2id hash there at each sign-in and move later.
+- **Signed tokens.** `crypto.Crypto` has HMAC, Ed25519 and AES-GCM. It has no RSA and no ES256: leave those checks in Node.
+- **Leave in Node, for now:** payments and their webhooks, sign-in through other companies, and whatever a mistake would open to everybody.
+
+**Moving people who are signed in.** A cookie that Blood signs is not one that Node can read, and the other way round: `http.Cookie.sign` and
+`express-session` or `iron-session` write different things. Choose before you switch:
+
+1. **Sessions kept in the database**, with a random name in the cookie: both can read them, and nobody notices. This is the easy case.
+2. **Signed cookies:** write in Blood the check of the old format, HMAC-SHA-256 in most cases, and accept both for as long as a session lasts.
+   Take vectors from Node, wrong ones included.
+3. **Neither:** everybody signs in again, on the day of the switch and again on the day you go back. Say it beforehand.
+
+`keep` can go back to Node by itself. With signed cookies that Node cannot read, that signs people out too.
+
 ## Checklist
 
 - [ ] The gain is measured, or you said openly there may be none.
@@ -214,6 +244,7 @@ After each release, check that the new service is really the one answering.
 - [ ] Outside data is never indexed or added without a bound: read the code, `scan` cannot certify most of it.
 - [ ] Expected outputs were written by the old code.
 - [ ] Real addresses replayed with no fallback behind; `unstable` lines read.
-- [ ] The way back was tried.
+- [ ] The way back was tried, also by somebody who was signed in.
+- [ ] `main` provides `crypto.awslc` and `tls.awslc`, and nothing that guards people calls `std.crypto` directly.
 - [ ] Deadlines, limits and caches were reviewed for life without the old service.
 - [ ] Logs read after each release.

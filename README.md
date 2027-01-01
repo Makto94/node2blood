@@ -46,7 +46,8 @@ time as before. If your service mostly waits, measure first:
 
 ## Install
 
-You need the Blood toolchain 0.0.23 in the `PATH`. Node is needed only for the demos.
+You need the Blood toolchain 0.0.28 in the `PATH`, and a system with glibc, not Alpine. The first build downloads AWS-LC, the C library used
+for `https://`, and checks its SHA-256. Node is needed only for the demos.
 
 ```sh
 git clone https://github.com/Makto94/node2blood
@@ -112,6 +113,14 @@ second time. A part that the old one changes by itself, such as a request id, ca
 | `--ignore a,b` | headers that may differ; your list replaces the default one | `date,server,connection,keep-alive,transfer-encoding,content-length,x-powered-by` |
 | `--limit N` | ask at most N addresses, `0` for all; the others are counted | `0` |
 | `--timeout MS` | how long to wait for one answer | `10000` |
+| `--show-values` | print the values of queries and cookies too | hidden |
+
+**What you can share.** The values after a `?` or a `#` and the values of `Set-Cookie` are printed as `***`, with the line of the list where
+the address is. The rest is printed as it is: the path itself, which may hold a token such as `/reset/8f3a…`, up to 24 bytes of the other
+headers and of the body where the two part. Read the output before you send it to somebody.
+
+**Every address is really asked**, of both services, and of the old one again after a difference. A link that works once, to confirm an
+email or to enter without a password, is used up, and one that cancels something cancels it. Take them out of the list.
 
 | Exit code | Meaning |
 |---|---|
@@ -227,6 +236,6 @@ start, and just under two with `--start-grace 5000`. Set it to what your service
   one in the new service is only shown as `unstable`, and the exit code is `3`, never `0`.
 - An answer that is larger than the HTTP library accepts is reported as `silent`, not compared.
 - `scan` knows a method of a trait by the name the compiler gives it, for example `app.Area_for_Square`.
-- The toolchain is pinned to 0.0.23.
-- Blood's authors declare its cryptography, JWT and TLS unaudited and not for production.
+- **`https://` goes through AWS-LC**, a maintained C library, but Blood's authors call their bindings to it unaudited. TLS 1.3 only.
+- The toolchain is pinned to 0.0.28. `scan` reads what that compiler emits, and another version can write it differently.
 - The outputs shown here come from a Windows build. `keep` was also tried on Linux x86-64, not on macOS.

@@ -256,13 +256,13 @@ priv fn ir_private(words: str) -> bool {
     " $words ".contains(" internal ") || " $words ".contains(" private ")
 }
 
-/// `@.fn_<hash> = … c"package:name#hash\00"`: who the hash belongs to.
+/// `@.fn_<hash> = … c"package:name\00"`, with `#hash` after the name until Blood 0.0.23: who the hash belongs to.
 priv fn ir_owner(mut code: ScanCode, name: str, value: str) {
     if !name.starts_with(".fn_") { return }
     let parts: Vec<str> = []
     for p in value.split("\"") { parts.push(p.clone()) }
     let .Some(text) = parts.get_cloned(1) else { return }
-    let full: str = text.split("#").get_cloned(0) ?? ""
+    let full: str = text.replace("\\00", "").split("#").get_cloned(0) ?? ""
     let plain: str = full.split(":").get_cloned(1) ?? full.clone()
     code.owners.insert(name.replace(".fn_", ""), plain)
 }
