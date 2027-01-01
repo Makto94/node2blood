@@ -1,7 +1,7 @@
 # From Node to Blood without breaking the site
 
 For a developer with a Node backend in production. It comes from moving the backend of one of our
-sites, a football statistics site, off Node, and from a smaller move on another project, with Blood 0.0.23 in December 2026. The chapter on security is for 0.0.28.
+sites, a football statistics site, off Node, and from a smaller move on another project, with Blood 0.0.23 in December 2026. The chapter on security is for 0.0.30.
 
 Blood is early pre-alpha. This guide promises no speed: it is about not breaking what works.
 
@@ -60,7 +60,7 @@ people feel; the rest was API calls and internal clicks.
 Before porting, build a minimal program that touches the database driver, TLS, the headers
 your front server sends and the target machine. Run the real release build, not only the check.
 
-- The Blood server accepts 32 request headers and answers `431` beyond. In 0.0.23 the limit is fixed; 0.0.28 has `max_headers` and
+- The Blood server accepts 32 request headers and answers `431` beyond. In 0.0.23 the limit is fixed; since 0.0.28 there are `max_headers` and
   `max_head` in `http.Config`. Pass only the headers you read from the front server.
 - The HTTP package answers `400`, `408`, `413`, `414`, `417`, `431`, `501` and `505` on its own, without
   going through your code. While the old service is still behind, fall back on all of them.
@@ -209,10 +209,11 @@ After each release, check that the new service is really the one answering.
 
 ## Security: what to trust, and what to leave in Node
 
-Blood 0.0.28 lets a program choose who does its cryptography. In `main` you provide one of the two:
+Blood lets a program choose who does its cryptography. In `main` you provide one of the two:
 
 | | `crypto.Unaudited`, `tls.Unaudited` | `crypto.awslc`, `tls.awslc` |
 |---|---|---|
+| Permission in `package.blood` | none | `allow_ffi: true`, and `caps: [.Random]` for `crypto.awslc`, `caps: [.Fs, .Random]` for `tls.awslc` |
 | Who wrote it | Blood's authors, in Blood | AWS-LC and the reference Argon2, maintained C libraries |
 | What is not proven | all of it | the bindings between Blood and the libraries |
 | Runs on | everything Blood builds for | not Alpine (musl), not Windows on ARM, not WebAssembly |
@@ -224,7 +225,9 @@ Code that calls `std.crypto` or `std.hash` directly does not go through that cho
 - **Outgoing connections are TLS 1.3 only.** Try each service you call before you port the code that calls it.
 - **Passwords.** `crypto.argon2` reads what Node wrote with Argon2id, if you keep memory, passes, lanes and salt. There is no bcrypt and no
   scrypt in `crypto.Crypto`: leave that sign-in in Node, or save an Argon2id hash there at each sign-in and move later.
-- **Signed tokens.** `crypto.Crypto` has HMAC, Ed25519 and AES-GCM. It has no RSA and no ES256: leave those checks in Node.
+- **Signed tokens.** `crypto.Crypto` has HMAC, Ed25519 and AES-GCM, and since Blood 0.0.29 also RSA and ECDSA on P-256 and P-384, the
+  signatures behind `RS256`, `PS256`, `ES256` and `ES384`. They check a signature, not a token: you still compare the algorithm with the
+  one you expect, the issuer, the audience and the dates. Take vectors from Node, forged ones included, before you move that check.
 - **Leave in Node, for now:** payments and their webhooks, sign-in through other companies, and whatever a mistake would open to everybody.
 
 **Moving people who are signed in.** A cookie that Blood signs is not one that Node can read, and the other way round: `http.Cookie.sign` and

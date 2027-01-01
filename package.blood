@@ -1,8 +1,8 @@
 Package {
     name: "node2blood"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "node2blood.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

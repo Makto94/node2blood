@@ -173,7 +173,7 @@ test "the exit code says certified, not certified and cut file apart" {
     } }
 }
 
-test "the names are read as 0.0.28 writes them too" {
+test "the names are read as 0.0.28 and later write them too" {
     provide { std.sys.Random.Fixed } {
         let now: str = SCAN_CLEAN.replace("#aa11\\00", "\\00").replace("#bb22\\00", "\\00")
         assert now != SCAN_CLEAN

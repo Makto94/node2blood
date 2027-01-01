@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>node2blood: move a service from Node to Blood, one piece at a time</title>
+<meta name="description" content="Move a Node service to Blood one piece at a time: find what can crash it, compare the old and the new one on real addresses, and go back if it keeps falling.">
+<link rel="canonical" href="https://makto94.github.io/node2blood/">
+<meta property="og:title" content="node2blood">
+<meta property="og:description" content="Move from Node to Blood one piece at a time, and know it answers the same.">
+<meta property="og:image" content="https://makto94.github.io/node2blood/img/banner.webp">
+<meta property="og:url" content="https://makto94.github.io/node2blood/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 1l13 7.5v15L16 31z' fill='%23d3203c'/%3E%3Cpath d='M16 1L3 8.5v15L16 31z' fill='%232f9a5f'/%3E%3C/svg%3E">
+<style>
+:root{--bg:#08231a;--panel:#0e3326;--line:#1f5340;--green:#3fb574;--red:#e0304b;--text:#e9f5ee;--soft:#a5c9b6;--mono:ui-monospace,"SF Mono","Cascadia Code","JetBrains Mono",Menlo,Consolas,monospace;--sans:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--text);font:400 18px/1.6 var(--sans)}
+a{color:inherit;text-underline-offset:.2em}:focus-visible{outline:3px solid #fff;outline-offset:3px}
+.in{width:min(1120px,100% - 40px);margin-inline:auto}
+.hero{position:relative;min-height:100svh;display:flex;flex-direction:column;overflow:hidden}.hero canvas{position:absolute;inset:0;width:100%;height:100%}
+.bar{position:relative;z-index:1;display:flex;gap:26px;justify-content:flex-end;padding-block:24px;font-size:16px}.bar a{text-decoration:none}.bar a:hover{text-decoration:underline}
+.say{position:relative;z-index:1;margin-top:auto;padding-bottom:clamp(40px,8vh,84px);pointer-events:none;display:flex;flex-wrap:wrap;gap:24px 60px;align-items:end;justify-content:space-between}.say a{pointer-events:auto}
+.say p{margin:0;font-size:clamp(27px,4vw,48px);line-height:1.1;font-weight:700;letter-spacing:-.025em;max-width:15em;text-wrap:balance}
+.go{display:flex;gap:12px;flex-wrap:wrap}.btn{display:inline-block;border:0;border-radius:6px;padding:13px 22px;font:600 17px/1.3 var(--sans);text-decoration:none;cursor:pointer;background:var(--text);color:var(--bg)}.btn.b{background:var(--panel);color:var(--text)}.btn.r{background:var(--red);color:#fff}.btn:hover{filter:brightness(1.1)}.btn[disabled]{opacity:.5;cursor:default}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+section{padding-block:clamp(70px,10vw,130px);border-top:1px solid var(--line)}
+h2{font-size:clamp(33px,5.4vw,64px);line-height:1.04;letter-spacing:-.035em;font-weight:800;margin:0 0 20px;max-width:14em;text-wrap:balance}h2 em{font-style:normal;color:#ff6a7e}
+.lead{font-size:clamp(18px,2vw,21px);max-width:38em;color:var(--soft);margin:0 0 42px}.note{color:var(--soft);font-size:16px;max-width:46em;margin:30px 0 0}
+.cmp{display:grid;grid-template-columns:270px minmax(0,1fr) minmax(0,1fr);gap:12px}.ad{display:grid;gap:6px;align-content:start}
+.ad button{all:unset;box-sizing:border-box;cursor:pointer;font:400 15px/1.4 var(--mono);padding:11px 14px;border-radius:6px;display:flex;justify-content:space-between;gap:10px}.ad button:hover{background:var(--panel)}.ad button:focus-visible{outline:3px solid #fff}.ad [aria-pressed=true]{background:var(--panel);box-shadow:inset 3px 0 var(--text)}.ad b{font:600 14px/1.4 var(--sans)}.same{color:#7fdca7}.diff{color:#ff8999}.uns{color:#f2cf7c}
+.pane{background:var(--panel);border-radius:8px;padding:20px 22px;min-height:232px;border-top:5px solid var(--green);min-width:0}.pane.n{border-color:var(--red)}.pane h3{margin:0 0 12px;font-size:17px}.pane pre{margin:0;font:400 15px/1.8 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}mark{background:#fff;color:#8c0f25;border-radius:3px;padding:1px 4px;font-weight:700}
+.stage{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.slot{background:var(--panel);border-radius:8px;padding:22px;min-height:150px;display:flex;flex-direction:column;justify-content:space-between;border:2px solid transparent;transition:.35s}.slot b{font-size:22px}.slot small{font:400 15px var(--mono);color:var(--soft)}.slot.new{background:#8f1730}.slot.new small,.slot.old small{color:#fff}.slot.old{background:#1e7a4a}.slot.down{background:none;border:2px dashed #ff8999}
+.ctl{display:flex;flex-wrap:wrap;gap:16px 28px;align-items:center;margin-top:20px}.ctl p{margin:0;flex:1 1 24em;font-size:19px;min-height:3.2em}
+.gain{display:grid;grid-template-columns:repeat(3,1fr);gap:40px}.gain h3{margin:0 0 16px;font-size:19px}.gain p{margin:0 0 9px;display:flex;align-items:center;gap:12px;font-weight:600;white-space:nowrap}.gain p::before{content:"";height:34px;border-radius:5px;flex:0 1 calc(var(--w)*.68%);background:var(--green)}.gain p+p::before{background:var(--red)}
+.seen p::before{animation:g .9s cubic-bezier(.2,.8,.2,1) both}@keyframes g{from{flex-basis:0}}
+pre.cmd{margin:0;background:#041610;border-radius:8px;padding:24px;font:400 15px/1.85 var(--mono);overflow-x:auto}.cp{margin:18px 0 0;display:flex;gap:12px;flex-wrap:wrap}.warn{margin-top:50px;max-width:46em;color:var(--soft);font-size:17px}.warn b{color:var(--text)}
+footer{border-top:1px solid var(--line);padding-block:30px;font-size:16px;color:var(--soft)}footer .in{display:flex;flex-wrap:wrap;gap:10px 26px;justify-content:space-between}
+@media(max-width:860px){.cmp{grid-template-columns:1fr}.pane{min-height:0}.gain{grid-template-columns:1fr}pre.cmd{font-size:13.5px}}@media(max-width:520px){.stage{gap:8px}.slot{padding:14px 12px;min-height:130px}.slot b{font-size:17px}.slot small{font-size:13px}.bar{gap:18px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<header class="hero" id="top"><canvas id="hex" aria-hidden="true"></canvas>
+<nav class="bar in"><a href="https://github.com/Makto94/node2blood/blob/main/GUIDE.md">Guide</a><a href="#gain">Numbers</a><a href="https://github.com/Makto94/node2blood">GitHub</a></nav>
+<h1 class="sr">node2blood</h1>
+<div class="say in"><p>Move from Node to Blood one piece at a time, and know it answers the same.</p><div class="go"><a class="btn" href="#try">Try it</a><a class="btn b" href="https://github.com/Makto94/node2blood/blob/main/GUIDE.md">Read the guide</a></div></div></header>
+<main>
+<section><div class="in"><h2>Ask both the same. <em>Believe the difference.</em></h2>
+<p class="lead"><code>replay</code> takes the addresses people really visited, asks the old and the new service, and compares the status, the headers and every byte. These six are the demo that comes with it. Choose one.</p>
+<div class="cmp"><div class="ad" id="ad"></div><div class="pane"><h3>Old service</h3><pre id="old"></pre></div><div class="pane n"><h3>New service</h3><pre id="new"></pre></div></div>
+<p class="note" id="why" aria-live="polite"></p></div></section>
+
+<section><div class="in"><h2>If it keeps falling, <em>it goes back.</em></h2>
+<p class="lead"><code>keep</code> runs the copies of the new service. It does not trust the old one blindly either: first it tries it beside the new one, and it goes back only if that one holds.</p>
+<div class="stage" id="stage"><div class="slot"><small>8080</small><b></b></div><div class="slot"><small>8081</small><b></b></div><div class="slot"><small>8082, trial</small><b></b></div></div>
+<div class="ctl"><p id="said" aria-live="polite">Two copies of the new version are serving.</p><button class="btn r" id="break">Break the new version</button></div>
+<p class="note">A drawing, faster than the real thing. With the default options a version that dies at once is replaced in about 16 seconds, and one that starts but never answers in about four minutes.</p></div></section>
+
+<section id="gain"><div class="in"><h2>What one of our sites <em>gained</em></h2>
+<p class="lead">Next turned off, and its pages written by Blood. Green is before, red is after.</p>
+<div class="gain" id="bars"><div><h3>Memory of the whole site, peak</h3><p style="--w:100">945 MB</p><p style="--w:29.4">278 MB</p></div><div><h3>Processor time for each page</h3><p style="--w:100">137 ms</p><p style="--w:40.9">56 ms</p></div><div><h3>Typical time of a player page</h3><p style="--w:100">104 ms</p><p style="--w:14.4">15 ms</p></div></div>
+<p class="note">Different hours of the same site, not a laboratory test; part of the backend was still Node. The gain came from the pages: moving the rest of the API showed no further saving we could prove. <a href="https://github.com/Makto94/node2blood/blob/main/GUIDE.md#first-when-not-to-do-it">When not to do it</a>.</p></div></section>
+
+<section id="try"><div class="in"><h2>See it catch <em>four mistakes</em></h2>
+<p class="lead">You need Blood 0.0.30 and, for this demo, Node. The old service can be Python, PHP or anything that speaks HTTP.</p>
+<pre class="cmd" id="cmd">git clone https://github.com/Makto94/node2blood && cd node2blood
+blood pkg fetch && blood build --release
+node demo/pair.mjs 3000 4000 &
+printf '/players/two%%20words\n/json\n/cut\n/trap\n/clock\n/about\n' > paths.txt
+./node2blood replay --old http://127.0.0.1:3000 --new http://127.0.0.1:4000 paths.txt</pre>
+<div class="cp"><button class="btn" id="copy">Copy</button><a class="btn b" href="https://github.com/Makto94/node2blood">Open on GitHub</a></div>
+<p class="warn"><b>Blood is early pre-alpha</b>, and this tool can change with it. It does not translate your code, and a list that does not hold a case proves nothing about that case. Keep the old service ready.</p></div></section>
+</main>
+<footer><div class="in"><span>node2blood, MIT license</span><span><a href="https://github.com/Makto94/node2blood">GitHub</a> &nbsp; <a href="https://makto94.github.io/bloodust/">Starting something new?</a></span></div></footer>
+<script>
+const $=s=>document.querySelector(s),calm=matchMedia('(prefers-reduced-motion:reduce)').matches,rest=ms=>new Promise(r=>setTimeout(r,calm?0:ms));
+// The letters are strokes on a grid: 10 is the height of an o, 0 the line it stands on.
+const O='M0-5a5 5 0 1 0 10 0a5 5 0 1 0-10 0',L={b:['M0-16V0'+O,10],l:['M0-16V0',0],o:[O,10],d:['M10-16V0'+O,10],n:['M0 0V-10M0-5a5 5 0 0 1 10 0V0',10],e:['M0-5H10a5 5 0 1 0-1.9 3.9',10],2:['M.4-11.6a4.7 4.7 0 1 1 8.4 3.1L.4 0H10',10]};
+function word(g,text,x,y,k){g.save();g.translate(x,y);g.scale(k,k);g.lineWidth=3.1;g.lineCap=g.lineJoin='round';for(const c of text){g.stroke(new Path2D(L[c][0]));g.translate(L[c][1]+5.2,0)}g.restore()}
+const wide=t=>[...t].reduce((n,c)=>n+L[c][1]+5.2,-5.2)+3.1;
+{const c=$('#hex'),g=c.getContext('2d');let W,H,P=[],on=true,raf=0,px,r,mx=-999,my=-999,t0=performance.now();
+const mix=(a,b,t)=>a.map((v,i)=>Math.round(v+(b[i]-v)*t));
+function lay(){const b=c.getBoundingClientRect();px=Math.min(devicePixelRatio||1,2);W=b.width;H=b.height;c.width=W*px;c.height=H*px;P=[];
+ const lines=W<640?['node','2','blood']:['node2blood'],k=Math.min((Math.min(W,1240)-40)/Math.max(...lines.map(wide)),H*.52/(lines.length*20)),m=document.createElement('canvas');m.width=W;m.height=H;const q=m.getContext('2d',{willReadFrequently:true}),top=H*(lines.length>1?.13:.22)+16*k;
+ lines.forEach((s,i)=>word(q,s,(W-wide(s)*k)/2+1.55*k,top+i*20*k,k));const d=q.getImageData(0,0,W,H).data;
+ r=Math.max(3.2,k*.52);const dx=r*1.732,dy=r*1.5;let row=0;for(let y=0;y<H+r;y+=dy,row++)for(let x=row%2?dx/2:0;x<W+r;x+=dx){const X=Math.min(W-1,x|0),Y=Math.min(H-1,y|0),ink=d[(Y*W+X)*4+3]>110;if(ink||Math.random()<.3)P.push({x,y,ink,h:0,n:Math.random(),at:(lines.length>1?y/H*1.5:x/W)*2600+Math.random()*700+500})}
+ if(calm){P.forEach(p=>p.h=goal(p));draw()}}
+const goal=p=>{const s=W<640?p.y/H*1.7:p.x/W;return s>.42+(p.n-.5)*.2?1:0};
+function draw(){g.setTransform(px,0,0,px,0,0);g.clearRect(0,0,W,H);for(const p of P){const s=p.ink?r*.9*(1-Math.sin(p.h*Math.PI)*.75):r*.34;const col=p.ink?mix([63,181,116],[224,48,75],p.h):mix([24,74,55],[104,28,45],p.h);g.fillStyle='rgb('+col+')';g.beginPath();for(let i=0;i<6;i++){const a=Math.PI/6+i*Math.PI/3;g.lineTo(p.x+Math.cos(a)*s,p.y+Math.sin(a)*s)}g.fill()}}
+function tick(now){raf=0;const R=Math.min(110,W*.16);for(const p of P){const near=(p.x-mx)**2+(p.y-my)**2<R*R;const to=near?1-goal(p):now-t0>p.at?goal(p):0;p.h+=(to-p.h)*(near?.16:.07)}draw();if(on&&!document.hidden)raf=requestAnimationFrame(tick)}
+const wake=()=>{if(!calm&&on&&!raf)raf=requestAnimationFrame(tick)},h=$('#top');h.addEventListener('pointermove',e=>{const b=c.getBoundingClientRect();mx=e.clientX-b.left;my=e.clientY-b.top});for(const e of['pointerleave','pointerup','pointercancel'])h.addEventListener(e,v=>{if(e=='pointerleave'||v.pointerType!='mouse')mx=my=-999});
+new IntersectionObserver(e=>{on=e[0].isIntersecting;wake()}).observe(c);document.addEventListener('visibilitychange',wake);let w0=innerWidth,h0=innerHeight,t;/* a phone that hides its address bar is no new size */addEventListener('resize',()=>{if(innerWidth!=w0||Math.abs(innerHeight-h0)>140){w0=innerWidth;h0=innerHeight;clearTimeout(t);t=setTimeout(lay,120)}});lay();wake()}
+{const H='content-type: text/html; charset=utf-8\n\n',D=[
+['/players/two%20words','differs','200\n'+H+'<h1>/players/two words</h1>','<mark>404</mark>\n…\n\nnot found','A name with a space. The new service looked for it still encoded.'],
+['/json','differs','200\n'+H+'<h1>/json</h1>','200\ncontent-type: text/html<mark>, no charset</mark>\n\n<h1>/json</h1>','The page looks the same, but accents would break in some browsers.'],
+['/cut','differs','200\n'+H+'<h1>/cut</h1>','200\n'+H+'<h1>/cut<mark>cut here</mark>','The end of the page is missing.'],
+['/trap','silent','200\n'+H+'<h1>/trap</h1>','<mark>no answer</mark>','The process died on this request.'],
+['/clock','unstable','200\n\n0','200\n\n<mark>2</mark>','The old service changes this by itself at every visit. It cannot be compared, and node2blood says so instead of guessing.'],
+['/about','same','200\n'+H+'<h1>/about</h1>','200\n'+H+'<h1>/about</h1>','Status, headers and body are the same.']];
+const esc=s=>s.replace(/<(?!\/?mark>)/g,'&lt;');const ad=$('#ad');const show=i=>{const d=D[i];$('#old').innerHTML=esc(d[2]);$('#new').innerHTML=esc(d[3]);$('#why').textContent=d[4];[...ad.children].forEach((b,j)=>b.setAttribute('aria-pressed',i==j))};
+D.forEach((d,i)=>{const b=document.createElement('button'),s=document.createElement('b');b.append(d[0],s);s.textContent=d[1];s.className={same:'same',unstable:'uns'}[d[1]]||'diff';b.onclick=()=>show(i);ad.append(b)});show(0)}
+{const S=[...$('#stage').children],said=$('#said'),btn=$('#break'),set=(i,k,t)=>{S[i].className='slot '+k;S[i].lastChild.textContent=t};const start=()=>{set(0,'new','New');set(1,'new','New');set(2,'','Empty')};start();let back=false;
+btn.onclick=async()=>{if(back){start();back=false;said.textContent='Two copies of the new version are serving.';btn.textContent='Break the new version';return}btn.disabled=true;
+for(let n=1;n<4;n++){set(n%2,'down','Fell');said.textContent=`The new version fell ${n==1?'once':n==2?'twice':'three times'}. That copy starts again.`;await rest(900);set(n%2,'new','New');await rest(600)}
+set(2,'old','Old, on trial');said.textContent='One copy of the old version is tried on the next port. Nothing is stopped.';await rest(1900);
+for(let n=1;n<4;n++){set(n%2,'down','Fell');said.textContent=`The old one answers every check. The new one has fallen ${n} more.`;await rest(900);if(n<3){set(n%2,'new','New');await rest(500)}}
+set(1,'old','Old');said.textContent='So it goes back, one copy at a time.';await rest(1500);set(0,'old','Old');await rest(900);set(2,'','Empty');said.textContent='The old version is serving again. Now there is time to look for the fault.';btn.disabled=false;btn.textContent='Start over';back=true}}
+new IntersectionObserver((e,o)=>{if(e[0].isIntersecting){e[0].target.classList.add('seen');o.disconnect()}},{threshold:.2}).observe($('#bars'));
+$('#copy').onclick=async e=>{try{await navigator.clipboard.writeText($('#cmd').textContent);e.target.textContent='Copied'}catch{getSelection().selectAllChildren($('#cmd'))}setTimeout(()=>e.target.textContent='Copy',1600)};
+</script>
+</body>
+</html>
